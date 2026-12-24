@@ -602,6 +602,23 @@ export class Bridge {
     } catch (error) { delete sessions[id]; this.runtime.delete(key); throw error; }
   }
 
+  bindGroup({ chatId, mode = 'dedicated', sessionId, sourceChat } = {}) {
+    if (typeof chatId !== 'string' || !chatId.trim()) throw new Error('无效群 chatId');
+    const ownerChat = sourceChat || this.state.owner?.chatId;
+    if (mode === 'topic') {
+      const prev = this.groupBindings[chatId]?.mode === 'topic' ? (this.groupBindings[chatId].topics || {}) : {};
+      this.groupBindings[chatId] = { mode: 'topic', autoReply: true, topics: prev };
+      this.save();
+      return { chatId, mode: 'topic' };
+    }
+    if (!ownerChat || !sessionId || !this.sessions[ownerChat]?.[sessionId]) {
+      throw new Error('找不到要绑定的会话');
+    }
+    this.groupBindings[chatId] = { mode: 'dedicated', autoReply: true, sourceChat: ownerChat, sessionId };
+    this.save();
+    return { chatId, mode: 'dedicated', sourceChat: ownerChat, sessionId };
+  }
+
   runtimeForThread(threadId) {
     for (const run of this.runtime.values()) if (run.threadId === threadId) return run;
     return null;

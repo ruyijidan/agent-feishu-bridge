@@ -73,7 +73,7 @@ try {
     const routePath = path.join(stateDir, remoteRoute.routeFile);
     if (!fs.existsSync(routePath)) continue;
     const route = JSON.parse(fs.readFileSync(routePath, 'utf8'));
-    codex = new ThreadRouter(codex, { routeName: remoteRoute.routeName, threadId: route.threadId, threadIds: route.threadIds, cwd: workspace,
+    codex = new ThreadRouter(codex, { routeName: remoteRoute.routeName, threadId: route.threadId, threadIds: route.threadIds, routeFile: routePath, cwd: workspace,
       endpointFile: path.join(stateDir, remoteRoute.endpointFile) });
   }
   status.codex = 'connected'; writeStatus();
@@ -135,6 +135,7 @@ try {
   await bridge.restore();
   control = await serveControl(path.join(stateDir,'control.sock'), codex, {
     'bridge/session/import': params => bridge.importSession(params),
+    'bridge/group/bind': params => bridge.bindGroup(params),
     'bridge/session/select': params => bridge.selectSession(params),
     'bridge/session/repair': params => bridge.repairSession(params),
     'bridge/session/list': () => ({ sessions: bridge.state.sessions, chats: bridge.state.chats }),

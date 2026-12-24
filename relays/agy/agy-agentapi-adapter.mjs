@@ -173,7 +173,7 @@ export function createAgentApiHandler({
         await new Promise((resolve, reject) => {
           const child = spawn('/bin/bash', [startScript, '--background'], {
             cwd,
-            env: cleanEnv({ TERM: 'xterm-256color' }),
+            env: cleanEnv({ TERM: 'xterm-256color', AGY_THREAD_ID: normalizedId }),
             stdio: ['ignore', 'ignore', 'pipe'],
           });
           let stderr = '';

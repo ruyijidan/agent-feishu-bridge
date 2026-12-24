@@ -3,10 +3,12 @@ import { EventEmitter } from 'node:events';
 import { Codex } from './codex.mjs';
 
 export class ThreadRouter extends EventEmitter {
-  constructor(primary, { threadId, threadIds = [threadId], endpointFile, routeName = 'mac', cwd, createClient = socket => new Codex(null, cwd, null, 'relay', { socket }) }) {
+  constructor(primary, { threadId, threadIds = [threadId], routeFile = null, endpointFile, routeName = 'mac', cwd, createClient = socket => new Codex(null, cwd, null, 'relay', { socket }) }) {
     super();
     this.primary = primary;
     this.threadIds = new Set(threadIds.filter(Boolean));
+    this.routeFile = routeFile;
+    this.routeMtimeMs = 0;
     this.endpointFile = endpointFile;
     this.routeName = routeName;
     this.createClient = createClient;
@@ -15,7 +17,22 @@ export class ThreadRouter extends EventEmitter {
     for (const type of ['notification', 'request']) primary.on(type, message => this.emit(type, message));
   }
 
-  ownsThread(threadId) { return this.threadIds.has(threadId); }
+  reloadRoutes() {
+    if (!this.routeFile) return;
+    try {
+      const mtimeMs = fs.statSync(this.routeFile).mtimeMs;
+      if (mtimeMs === this.routeMtimeMs) return;
+      const parsed = JSON.parse(fs.readFileSync(this.routeFile, 'utf8'));
+      const ids = Array.isArray(parsed.threadIds) ? parsed.threadIds : (parsed.threadId ? [parsed.threadId] : []);
+      this.threadIds = new Set(ids.filter(Boolean));
+      this.routeMtimeMs = mtimeMs;
+    } catch {}
+  }
+  ownsThread(threadId) {
+    if (this.threadIds.has(threadId)) return true;
+    this.reloadRoutes();
+    return this.threadIds.has(threadId);
+  }
   isMacThread(threadId) { return (this.routeName === 'mac' && this.ownsThread(threadId)) || this.primary.isMacThread?.(threadId) || false; }
   isRoutedThread(threadId) { return this.ownsThread(threadId) || this.primary.isRoutedThread?.(threadId) || false; }
 

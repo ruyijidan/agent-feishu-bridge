@@ -142,6 +142,15 @@ function extractInputText(input) {
   return parts.join('\n').trim();
 }
 
+function parseGeminiChatUrl(raw) {
+  const s = String(raw || '').trim().replace(/^<|>$/g, '');
+  const m = /^https?:\/\/gemini\.google\.com\/(?:u\/(\d+)\/)?app\/([a-z0-9]+)/i.exec(s);
+  if (!m) return null;
+  const account = m[1] ?? '0';
+  const chatId = m[2];
+  return { account, chatId, url: `https://gemini.google.com/u/${account}/app/${chatId}` };
+}
+
 function formatStatus(prefs) {
   const st = loadGdevState();
   const url = st.urls?.[prefs.account] || '（新对话）';
@@ -157,6 +166,7 @@ function formatStatus(prefs) {
     ``,
     `可用快捷指令（发给本会话）：`,
     `/model [模型] [思考等级]  切换模型与思考模式（如 /model auto、/model carbon high、/model neon medium、/model high）`,
+    `/open <网页链接>  接管浏览器里已有的 Gemini 老对话`,
     `/gnew  新开一条 Gemini 网页对话（避免与飞书 /new 冲突）`,
     `/u0    切到 Pro 账号 (/u/0)`,
     `/u1    切到 Ultra 账号 (/u/1)`,
@@ -239,6 +249,31 @@ async function executeTurn(run, promptText) {
     const st = loadGdevState();
     const url = st.urls?.[prefs.account] || `https://gemini.google.com/u/${prefs.account}/app（尚未创建）`;
     return finishTurn(run, 'completed', `当前 /u/${prefs.account} 对话链接：\n${url}`);
+  }
+  if (trimmed === '/open' || trimmed.startsWith('/open ')) {
+    const raw = trimmed.slice('/open'.length).trim();
+    const parsed = parseGeminiChatUrl(raw);
+    if (!parsed) {
+      return finishTurn(
+        run,
+        'completed',
+        '请提供有效的 Gemini 网页对话链接，例如：\n/open https://gemini.google.com/u/1/app/xxxxxxxxxxxx'
+      );
+    }
+    prefs.account = parsed.account;
+    savePrefs(prefs);
+    const st = loadGdevState();
+    st.urls ||= {};
+    st.urls[parsed.account] = parsed.url;
+    st.account = parsed.account;
+    st.url = parsed.url;
+    saveGdevState(st);
+    const accLabel = parsed.account === '1' ? 'Ultra (/u/1)' : parsed.account === '0' ? 'Pro (/u/0)' : `/u/${parsed.account}`;
+    return finishTurn(
+      run,
+      'completed',
+      `✅ 已接管该 Gemini 网页老对话（账号 ${accLabel}）：\n${parsed.url}\n\n之后直接发消息就会在这条老对话里继续聊。`
+    );
   }
   if (trimmed === '/gnew') {
     const st = loadGdevState();
