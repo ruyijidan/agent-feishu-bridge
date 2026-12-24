@@ -1,0 +1,20 @@
+[Unit]
+Description=Feishu Multi-Agent Bridge Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/agent-feishu-bridge
+Environment=CODEX_FEISHU_CONFIG_DIR=/etc/agent-feishu-bridge
+Environment=CODEX_FEISHU_STATE_DIR=/var/lib/agent-feishu-bridge
+Environment=BRIDGE_WORKSPACE=/opt/agent-feishu-bridge/workspace
+ExecStart=/usr/bin/node /opt/agent-feishu-bridge/src/main.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

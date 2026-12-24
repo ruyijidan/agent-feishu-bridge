@@ -1,0 +1,27 @@
+[Unit]
+Description=Local Gemini Web (gdev) Session Relay for Agent Feishu Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/agent-feishu-bridge/relays/gdev
+Environment=HOME=/root
+Environment=BRIDGE_STATE_DIR=/var/lib/agent-feishu-bridge
+Environment=GDEV_ROUTE_NAME=gdev
+Environment=GDEV_THREAD_ID=00000000-0000-4000-8000-000000000002
+Environment=GDEV_SCRIPT=/opt/gemini-dev-mcp/bin/gdev.mjs
+Environment=GDEV_CWD=/opt/gemini-dev-mcp
+Environment=GDEV_SERVER=DevBox
+Environment=GDEV_ACCOUNT=1
+Environment=GDEV_YOLO=1
+ExecStart=/usr/bin/node /opt/agent-feishu-bridge/relays/gdev/relay.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=process
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

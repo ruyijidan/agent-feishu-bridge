@@ -1,0 +1,19 @@
+{
+  "name": "agent-feishu-bridge",
+  "version": "1.0.0",
+  "description": "Self-hosted Feishu (Lark) WebSocket bridge for Codex, Antigravity CLI (AGY), and Gemini Web (gdev) with multi-session routing, shared terminal control, and remote JSONL task watches.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "node src/main.mjs",
+    "check": "node src/check.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.76.0",
+    "ws": "8.22.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,0 +1,11 @@
+node_modules/
+*.log
+*.tmp
+*.sock
+*.endpoint
+*.pid
+credentials.env
+.env
+state/
+workspace/
+.DS_Store

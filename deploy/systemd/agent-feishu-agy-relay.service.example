@@ -1,0 +1,24 @@
+[Unit]
+Description=Local AGY Session Relay for Agent Feishu Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/agent-feishu-bridge/relays/agy
+Environment=HOME=/root
+Environment=BRIDGE_STATE_DIR=/var/lib/agent-feishu-bridge
+Environment=AGY_ROUTE_NAME=agy
+Environment=AGY_THREAD_ID=00000000-0000-4000-8000-000000000001
+Environment=AGY_BIN=/root/.local/bin/agy
+Environment=AGY_CWD=/root
+ExecStart=/usr/bin/node /opt/agent-feishu-bridge/relays/agy/relay.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=process
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
