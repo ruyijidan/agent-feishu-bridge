@@ -19,6 +19,26 @@ export function formatElapsed(ms) {
   return `${hr}h${String(remMin).padStart(2, '0')}m`;
 }
 
+export function normalizeFeishuMarkdown(text) {
+  let out = String(text || '');
+  // Feishu strips non-http(s) links like [file.mp4](file:///abs/path), hiding the actual path.
+  // Expand file:// markdown links into explicit inline-code paths so full paths stay visible & copyable.
+  out = out.replace(/\[([^\]]+)\]\(file:\/\/([^)\s]+)\)/g, (_, rawLabel, rawTarget) => {
+    const label = String(rawLabel || '').trim();
+    let target = String(rawTarget || '').trim();
+    try {
+      target = decodeURIComponent(target);
+    } catch {}
+    const pathWithoutHash = target.split('#')[0];
+    const base = pathWithoutHash.split('/').filter(Boolean).pop() || '';
+    if (!label || label === base || label === target || label === pathWithoutHash) {
+      return `\`${target}\``;
+    }
+    return `${label}（\`${target}\`）`;
+  });
+  return out;
+}
+
 export function truncateUtf8Bytes(text, maxBytes = MAX_CARD_BODY_BYTES, suffix = '\n\n…（内容较长，完整内容见下方消息）') {
   const raw = String(text || '');
   if (Buffer.byteLength(raw) <= maxBytes) return { text: raw, truncated: false };
@@ -69,10 +89,10 @@ export function buildTaskCard({
     });
   }
 
-  const trimmedBody = String(body || '').trim();
+  const normalizedBody = normalizeFeishuMarkdown(String(body || '').trim());
   let truncated = false;
-  if (trimmedBody) {
-    const res = truncateUtf8Bytes(trimmedBody, maxBodyBytes);
+  if (normalizedBody) {
+    const res = truncateUtf8Bytes(normalizedBody, maxBodyBytes);
     truncated = res.truncated;
     elements.push({ tag: 'hr' });
     elements.push({
@@ -88,24 +108,24 @@ export function buildTaskCard({
         ? '需要你的回复才能继续 · 请按上方格式回复'
         : '引用本卡片即可直接续聊此会话（无需手写前缀）';
 
+  const footerText = String(note || defaultNote).replace(/[<>]/g, '');
   elements.push({
-    tag: 'note',
-    elements: [
-      {
-        tag: 'plain_text',
-        content: note || defaultNote,
-      },
-    ],
+    tag: 'markdown',
+    text_size: 'notation',
+    content: `<font color="grey">${footerText}</font>`,
   });
 
   return {
     card: {
+      schema: '2.0',
       config: { wide_screen_mode: true, update_multi: true },
       header: {
         template: meta.template,
         title: { tag: 'plain_text', content: title },
       },
-      elements,
+      body: {
+        elements,
+      },
     },
     truncated,
   };

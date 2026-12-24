@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Bridge } from '../src/bridge.mjs';
-import { buildTaskCard, extractCardHeaderTitle } from '../src/cards.mjs';
+import { buildTaskCard, extractCardHeaderTitle, normalizeFeishuMarkdown } from '../src/cards.mjs';
 
 class FakeCodex extends EventEmitter {
   constructor() {
@@ -165,6 +165,30 @@ test('failed turns always push a red alert card and extractCardHeaderTitle parse
   assert.ok(JSON.stringify(cards.at(-1).card).includes('编译失败 exit 2'));
 
   const { card } = buildTaskCard({ label: '后端服务', sessionId: 'api01', status: 'completed', body: 'ok' });
+  assert.equal(card.schema, '2.0');
   assert.equal(extractCardHeaderTitle(JSON.stringify(card)), '【后端服务 · api01】');
   assert.equal(extractCardHeaderTitle(JSON.stringify({ title: '【后端服务 · api01】', elements: [] })), '【后端服务 · api01】');
+});
+
+test('Card 2.0 preserves full file:// paths, headings, numbered lists, and inline code', () => {
+  const input = [
+    '对比视频：[demo.mp4](file:///Users/dev/Downloads/demo.mp4)',
+    '日志摘要：[构建日志](file:///tmp/build.log#L10-L20)',
+    '### 实测变化',
+    '1. 第一项 `LPIPS + Gram` 清晰度提升',
+    '   - 子项 A',
+    '   - 子项 B',
+  ].join('\n');
+  const normalized = normalizeFeishuMarkdown(input);
+  assert.ok(normalized.includes('`/Users/dev/Downloads/demo.mp4`'));
+  assert.ok(normalized.includes('构建日志（`/tmp/build.log#L10-L20`）'));
+  assert.ok(normalized.includes('### 实测变化'));
+  assert.ok(normalized.includes('1. 第一项 `LPIPS + Gram` 清晰度提升'));
+
+  const { card } = buildTaskCard({ label: '渲染任务', sessionId: 'r01', status: 'completed', body: input });
+  assert.equal(card.schema, '2.0');
+  assert.ok(Array.isArray(card.body.elements));
+  const serialized = JSON.stringify(card);
+  assert.ok(serialized.includes('/Users/dev/Downloads/demo.mp4'));
+  assert.ok(!serialized.includes('file:///'));
 });
