@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { readJson, writePrivate, redact, splitText, workspace } from './config.mjs';
 import { detectSessions } from './remote-watches.mjs';
+import { MAX_CARD_BODY_BYTES, buildTaskCard } from './cards.mjs';
 import { resolveHostAlias } from './ssh.mjs';
 
 export const HELP = `Codex 执行服务已连接，项目在开发服务器上执行。
@@ -34,8 +35,9 @@ export function extractText(message) {
 }
 
 export class Bridge {
-  constructor({ codex, send, stateDir, secrets = [], botId, log = console.log, location = '本机 Mac', executorId = 'default', executorLabel = '当前 Codex 执行端', resolveReply = null }) {
-    this.codex = codex; this.sendRaw = send; this.stateDir = stateDir; this.secrets = secrets; this.botId = botId; this.log = log;
+  constructor({ codex, send, sendCard = null, patchCard = null, stateDir, secrets = [], botId, log = console.log, location = '本机 Mac', executorId = 'default', executorLabel = '当前 Codex 执行端', resolveReply = null }) {
+    this.codex = codex; this.sendRaw = send; this.sendCardRaw = sendCard; this.patchCardRaw = patchCard; this.stateDir = stateDir; this.secrets = secrets; this.botId = botId; this.log = log;
+    this.lastChatMessageId = new Map(); this.nativeProgressCards = new Map();
     this.resolveReply = resolveReply;
     this.location = location; this.executorId = executorId; this.executorLabel = executorLabel;
     this.file = path.join(stateDir, 'bridge.json');
@@ -79,6 +81,7 @@ export class Bridge {
         const uuid = deliveryId ? crypto.createHash('sha256').update(`${deliveryId}:${index}`).digest('hex').slice(0,32) : undefined;
         const result = await this.sendRaw(chat, chunks[index], uuid);
         const messageId = typeof result === 'string' ? result : result?.messageId;
+        if (messageId) this.lastChatMessageId.set(chat, messageId);
         if (messageId && sessionId) {
           (this.state.messageRoutes ||= {})[messageId] = { chat, sessionId, at: Date.now() };
           ids.push(messageId);
@@ -130,12 +133,143 @@ export class Bridge {
     return named.length === 1 ? named[0] : undefined;
   }
   label(run) { return this.sessions[run.chat]?.[run.sessionId]?.name || run.name || '原有任务'; }
-  async sendRun(run, text, deliveryId) {
+  recordTerminalEvent(run, text) {
     const message = `【${this.label(run)} · ${run.sessionId || 'default'}】\n${text}`;
-    await this.send(run.chat, message, deliveryId, run.sessionId);
     this.terminalEvents.events.push({ seq: this.terminalEvents.next++, at: new Date().toISOString(), chat: run.chat, sessionId: run.sessionId || 'default', text: this.safe(message) });
     this.terminalEvents.events = this.terminalEvents.events.slice(-300);
     writePrivate(this.eventsFile, this.terminalEvents);
+  }
+  sendCard(chat, card, deliveryId, sessionId) {
+    const previous = this.sendQueues.get(chat) || Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      const uuid = deliveryId ? crypto.createHash('sha256').update(`${deliveryId}:card`).digest('hex').slice(0, 32) : undefined;
+      const result = await this.sendCardRaw(chat, card, uuid);
+      const messageId = typeof result === 'string' ? result : result?.messageId;
+      if (messageId) this.lastChatMessageId.set(chat, messageId);
+      if (messageId && sessionId) {
+        (this.state.messageRoutes ||= {})[messageId] = { chat, sessionId, at: Date.now() };
+        this.state.messageRoutes = Object.fromEntries(Object.entries(this.state.messageRoutes).filter(([, r]) => Date.now() - r.at < 7 * 86400000).slice(-4000));
+        this.save();
+      }
+      return messageId || null;
+    });
+    this.sendQueues.set(chat, next);
+    next.finally(() => { if (this.sendQueues.get(chat) === next) this.sendQueues.delete(chat); }).catch(() => {});
+    return next;
+  }
+  patchCard(chat, messageId, card) {
+    if (!this.patchCardRaw || !messageId) return Promise.resolve();
+    const previous = this.sendQueues.get(chat) || Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      try {
+        await this.patchCardRaw(messageId, card);
+      } catch (error) {
+        this.log('card_patch_error', this.safe(error.message));
+      }
+    });
+    this.sendQueues.set(chat, next);
+    next.finally(() => { if (this.sendQueues.get(chat) === next) this.sendQueues.delete(chat); }).catch(() => {});
+    return next;
+  }
+  async sendRun(run, text, deliveryId) {
+    const message = `【${this.label(run)} · ${run.sessionId || 'default'}】\n${text}`;
+    await this.send(run.chat, message, deliveryId, run.sessionId);
+    this.recordTerminalEvent(run, text);
+  }
+  async upsertProgressCard(run, summary, { forceNew = false, deliveryId = undefined } = {}) {
+    if (!this.sendCardRaw) return this.sendRun(run, summary, deliveryId);
+    this.recordTerminalEvent(run, summary);
+    const elapsedMs = run.started ? Math.max(0, Date.now() - run.started) : 0;
+    const { card } = buildTaskCard({
+      label: this.label(run),
+      sessionId: run.sessionId || 'default',
+      status: 'running',
+      body: this.safe(summary),
+      elapsedMs,
+      tools: run.tools || 0,
+      promptPreview: this.safe(run.promptPreview || ''),
+    });
+    if (!forceNew && run.statusCardId && this.patchCardRaw) {
+      await this.patchCard(run.chat, run.statusCardId, card);
+      return run.statusCardId;
+    }
+    const id = await this.sendCard(run.chat, card, deliveryId, run.sessionId);
+    if (id) run.statusCardId = id;
+    return id;
+  }
+  async deliverFinalRun(run, { status = 'completed', answer = '', error = '', deliveryId = undefined } = {}) {
+    if (!this.sendCardRaw) {
+      if (answer) await this.sendRun(run, answer, deliveryId);
+      if (status === 'failed') await this.sendRun(run, '任务失败：' + (error || '未知错误'), deliveryId ? `${deliveryId}:err` : undefined);
+      else if (status === 'interrupted') await this.sendRun(run, '任务已中断。', deliveryId ? `${deliveryId}:int` : undefined);
+      else if (!answer) await this.sendRun(run, '任务已结束，Codex 未返回文字结果。', deliveryId);
+      return;
+    }
+    const safeAnswer = this.safe(answer || '').trim();
+    const safeError = this.safe(error || '').trim();
+    let finalBody = safeAnswer;
+    if (status === 'failed') finalBody = [safeAnswer, '任务失败：' + (safeError || '未知错误')].filter(Boolean).join('\n\n');
+    else if (status === 'interrupted') finalBody = [safeAnswer, '任务已中断。'].filter(Boolean).join('\n\n');
+    else if (!finalBody) finalBody = '任务已结束，未返回文字结果。';
+    this.recordTerminalEvent(run, finalBody);
+
+    const elapsedMs = run.started ? Math.max(1000, Date.now() - run.started) : 0;
+    const cardId = run.statusCardId;
+    run.statusCardId = null;
+    const isAtBottom = Boolean(cardId && this.lastChatMessageId.get(run.chat) === cardId);
+    const fitsInCard = Buffer.byteLength(finalBody) <= MAX_CARD_BODY_BYTES;
+    const flipOnly = status === 'completed' && isAtBottom && elapsedMs < 8000 && fitsInCard;
+
+    if (flipOnly && this.patchCardRaw) {
+      const { card } = buildTaskCard({
+        label: this.label(run),
+        sessionId: run.sessionId || 'default',
+        status: 'completed',
+        body: finalBody,
+        elapsedMs,
+        tools: run.tools || 0,
+        promptPreview: this.safe(run.promptPreview || ''),
+      });
+      await this.patchCard(run.chat, cardId, card);
+      return;
+    }
+
+    if (cardId && this.patchCardRaw) {
+      const compactNote = status === 'completed'
+        ? '任务已完成，完整结果已推送至下方最新卡片。'
+        : status === 'failed'
+          ? '任务失败，详见下方告警卡片。'
+          : '任务已中断。';
+      const { card: compactCard } = buildTaskCard({
+        label: this.label(run),
+        sessionId: run.sessionId || 'default',
+        status,
+        body: compactNote,
+        elapsedMs,
+        tools: run.tools || 0,
+        promptPreview: this.safe(run.promptPreview || ''),
+      });
+      await this.patchCard(run.chat, cardId, compactCard);
+    }
+
+    const { card: finalCard, truncated } = buildTaskCard({
+      label: this.label(run),
+      sessionId: run.sessionId || 'default',
+      status,
+      body: finalBody,
+      elapsedMs,
+      tools: run.tools || 0,
+      promptPreview: this.safe(run.promptPreview || ''),
+    });
+    await this.sendCard(run.chat, finalCard, deliveryId, run.sessionId);
+    if (truncated) {
+      await this.send(
+        run.chat,
+        `【${this.label(run)} · ${run.sessionId || 'default'}】（完整输出）\n${finalBody}`,
+        deliveryId ? `${deliveryId}:full` : undefined,
+        run.sessionId
+      );
+    }
   }
   async pollNativeReplies() {
     if (this.pollingNativeReplies) return;
@@ -164,8 +298,28 @@ export class Bridge {
     const progress = head.progress;
     if (progress?.id && progress.text && progress.id !== checkpoint.progressId &&
         progress.turnId !== checkpoint.turnId && this.sessions[chat]?.[session.id]?.threadId === threadId) {
-      await this.sendRun({ chat, sessionId: session.id, name: session.name },
-        'AGY 进度\n' + progress.text, `native-progress:${chat}:${threadId}:${progress.id}`);
+      if (this.sendCardRaw) {
+        const existing = this.nativeProgressCards.get(session.id);
+        const sameTurn = existing && existing.turnId === progress.turnId;
+        const synthRun = {
+          chat,
+          sessionId: session.id,
+          name: session.name,
+          started: sameTurn ? existing.startedAt : Date.now(),
+          tools: 0,
+          statusCardId: sameTurn ? existing.messageId : null,
+        };
+        const msgId = await this.upsertProgressCard(synthRun, '执行进度\n' + progress.text, {
+          forceNew: !sameTurn,
+          deliveryId: `native-progress:${chat}:${threadId}:${progress.id}`,
+        });
+        if (msgId) {
+          this.nativeProgressCards.set(session.id, { turnId: progress.turnId, messageId: msgId, startedAt: synthRun.started });
+        }
+      } else {
+        await this.sendRun({ chat, sessionId: session.id, name: session.name },
+          'AGY 进度\n' + progress.text, `native-progress:${chat}:${threadId}:${progress.id}`);
+      }
       const next = { ...this.nativeReplies, [session.id]: { ...checkpoint, progressId: progress.id } };
       writePrivate(this.nativeRepliesFile, next);
       this.nativeReplies = next;
@@ -196,10 +350,29 @@ export class Bridge {
     for (const turn of pending.reverse()) {
       if (this.sessions[chat]?.[session.id]?.threadId !== threadId) return;
       const answers = turn.items.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary' && item.text).map(item => item.text);
-      if (turn.status === 'failed') answers.push('任务失败：' + (turn.error?.message || '未知错误'));
-      else if (turn.status === 'interrupted') answers.push('任务已中断。');
-      await this.sendRun({ chat, sessionId: session.id, name: session.name },
-        answers.join('\n\n') || '任务已结束，Codex 未返回文字结果。', `native-turn:${chat}:${threadId}:${turn.id}`);
+      if (this.sendCardRaw) {
+        const nativeCard = this.nativeProgressCards.get(session.id);
+        this.nativeProgressCards.delete(session.id);
+        const synthRun = {
+          chat,
+          sessionId: session.id,
+          name: session.name,
+          started: nativeCard?.startedAt || 0,
+          tools: 0,
+          statusCardId: nativeCard?.messageId || null,
+        };
+        await this.deliverFinalRun(synthRun, {
+          status: turn.status || 'completed',
+          answer: answers.join('\n\n'),
+          error: turn.error?.message || '',
+          deliveryId: `native-turn:${chat}:${threadId}:${turn.id}`,
+        });
+      } else {
+        if (turn.status === 'failed') answers.push('任务失败：' + (turn.error?.message || '未知错误'));
+        else if (turn.status === 'interrupted') answers.push('任务已中断。');
+        await this.sendRun({ chat, sessionId: session.id, name: session.name },
+          answers.join('\n\n') || '任务已结束，Codex 未返回文字结果。', `native-turn:${chat}:${threadId}:${turn.id}`);
+      }
       const next = { ...this.nativeReplies, [session.id]: { ...this.nativeReplies[session.id], threadId, turnId: turn.id } };
       writePrivate(this.nativeRepliesFile, next);
       this.nativeReplies = next;
@@ -589,15 +762,15 @@ export class Bridge {
         return { accepted: false, error: error.message };
       }
       if (turnId) {
-        await this.sendRun(current, '已把补充要求加入当前任务。');
+        await this.upsertProgressCard(current, '已收到补充要求，继续执行当前任务…');
         return { accepted: true, mode: 'steered', threadId: current.threadId, turnId };
       }
     }
-    const run = { chat, sessionId: session.id, name: session.name, threadId: session.threadId, turnId: null, busy: true, started: now, lastProgress: 0, finals: [], tools: 0 };
+    const run = { chat, sessionId: session.id, name: session.name, threadId: session.threadId, turnId: null, busy: true, started: now, lastProgress: 0, finals: [], tools: 0, statusCardId: null, promptPreview: text.replace(/\s+/g, ' ').trim().slice(0, 100) };
     this.runtime.set(runtimeKey, run);
     let startRequested = false;
     try {
-      await this.sendRun(run, '已收到，Codex 开始处理。');
+      await this.upsertProgressCard(run, '已收到，开始处理…', { forceNew: true });
       const options = this.threadOptions(session);
       if (!run.loaded) {
         const thread = await this.codex.call(run.threadId ? 'thread/resume' : 'thread/start', run.threadId ? { ...options, threadId: run.threadId, excludeTurns: true } : options, 90000);
@@ -631,7 +804,11 @@ export class Bridge {
       }
       run.busy = false;
       this.log('turn_start_error', this.safe(error.message));
-      await this.sendRun(run, '任务未能启动：' + error.message + '\n可重试；若会话无法恢复，发送“新会话”后重新下达任务。');
+      if (this.sendCardRaw) {
+        await this.deliverFinalRun(run, { status: 'failed', error: '任务未能启动：' + error.message + '\n可重试；若会话无法恢复，发送“新会话”后重新下达任务。' });
+      } else {
+        await this.sendRun(run, '任务未能启动：' + error.message + '\n可重试；若会话无法恢复，发送“新会话”后重新下达任务。');
+      }
       return { accepted: false, error: error.message };
     }
   }
@@ -654,13 +831,15 @@ export class Bridge {
     }
     if (msg.method === 'item/completed' && p.item?.type === 'agentMessage') {
       if (p.item.phase === 'commentary') {
-        if (Date.now() - run.lastProgress > 10000) { run.lastProgress = Date.now(); await this.sendRun(run, p.item.text); }
+        const minGap = this.sendCardRaw ? 3000 : 10000;
+        if (Date.now() - run.lastProgress > minGap) { run.lastProgress = Date.now(); await this.upsertProgressCard(run, p.item.text); }
       } else if (p.item.text) run.finals.push(p.item.text);
       return;
     }
     if (msg.method === 'item/started' && ['commandExecution', 'mcpToolCall', 'dynamicToolCall'].includes(p.item?.type)) {
       run.tools++;
-      if (Date.now() - run.lastProgress > 30000) { run.lastProgress = Date.now(); await this.sendRun(run, `正在执行任务，已开始 ${run.tools} 次工具操作。可发送“状态”或“停止”。`); }
+      const minGap = this.sendCardRaw ? 4000 : 30000;
+      if (Date.now() - run.lastProgress > minGap) { run.lastProgress = Date.now(); await this.upsertProgressCard(run, `正在执行任务，已开始 ${run.tools} 次工具操作。`); }
       return;
     }
     if (msg.method !== 'turn/completed') return;
@@ -669,14 +848,15 @@ export class Bridge {
     const turn = p.turn;
     this.log('turn_completed', { chat: run.chat, status: turn.status });
     if (this.nativeReplies[run.sessionId]?.threadId === run.threadId) {
+      if (run.statusCardId) {
+        this.nativeProgressCards.set(run.sessionId, { turnId: run.turnId, messageId: run.statusCardId, startedAt: run.started });
+        run.statusCardId = null;
+      }
       run.finals = [];
       return;
     }
     const answer = run.finals.join('\n\n'); run.finals = [];
-    if (answer) await this.sendRun(run, answer);
-    if (turn.status === 'failed') await this.sendRun(run, '任务失败：' + (turn.error?.message || '未知错误'));
-    else if (turn.status === 'interrupted') await this.sendRun(run, '任务已中断。');
-    else if (!answer) await this.sendRun(run, '任务已结束，Codex 未返回文字结果。');
+    await this.deliverFinalRun(run, { status: turn.status || 'completed', answer, error: turn.error?.message || '' });
   }
 
   async onRequest(msg) {
@@ -698,7 +878,14 @@ export class Bridge {
     const id = crypto.randomBytes(4).toString('hex');
     this.approvals.set(id, { id: msg.id, method, params: p, run, created: Date.now() });
     const questions = p.questions.map(q => `${q.question}${q.options?.length ? '\n选项：' + q.options.map(x => x.label).join(' / ') : ''}`).join('\n\n');
-    await this.sendRun(run, `Codex 需要你的回答（${id}）：\n${questions}\n\n回复：回答 ${id} 你的答案\n多个问题请按顺序用“ | ”分隔。`);
+    const qText = `需要你的回答（${id}）：\n${questions}\n\n回复：回答 ${id} 你的答案\n多个问题请按顺序用“ | ”分隔。`;
+    if (this.sendCardRaw) {
+      this.recordTerminalEvent(run, qText);
+      const { card } = buildTaskCard({ label: this.label(run), sessionId: run.sessionId || 'default', status: 'attention', body: this.safe(qText) });
+      await this.sendCard(run.chat, card, undefined, run.sessionId);
+    } else {
+      await this.sendRun(run, qText);
+    }
   }
 
   async resolveApproval(chat, action, id, answer) {

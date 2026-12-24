@@ -8,6 +8,7 @@ import { ThreadRouter } from './thread-router.mjs';
 import { Bridge } from './bridge.mjs';
 import { RemoteWatches } from './remote-watches.mjs';
 import { serveControl } from './control.mjs';
+import { extractCardHeaderTitle } from './cards.mjs';
 
 process.umask(0o077);
 const config = readConfig();
@@ -86,7 +87,9 @@ try {
         ]);
         if (result.code !== 0) return null;
         const message = result.data?.items?.find(x => x.message_id === messageId && x.chat_id === chat);
-        if (!message || message.msg_type !== 'text' || message.sender?.sender_type !== 'app' || message.sender?.id_type !== 'app_id' || message.sender?.id !== config.appId) return null;
+        if (!message || message.sender?.sender_type !== 'app' || message.sender?.id_type !== 'app_id' || message.sender?.id !== config.appId) return null;
+        if (message.msg_type === 'interactive') return extractCardHeaderTitle(message.body?.content);
+        if (message.msg_type !== 'text') return null;
         const body = JSON.parse(message.body?.content || '{}');
         return typeof body.text === 'string' ? body.text : null;
       } finally { clearTimeout(timer); }
@@ -100,6 +103,27 @@ try {
           log('feishu_message_sent', { chat, messageId: result.data?.message_id });
           return result.data?.message_id;
         } catch (error) { if (attempt === 2) throw new Error(`飞书消息未发送：${error.message}`); await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); }
+      }
+    },
+    sendCard: async (chat, card, deliveryId) => {
+      const uuid = deliveryId || crypto.randomUUID();
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const result = await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type: 'interactive', content: JSON.stringify(card), uuid } });
+          if (result.code !== 0) throw new Error(`飞书卡片发送失败 ${result.code}: ${result.msg}`);
+          log('feishu_card_sent', { chat, messageId: result.data?.message_id });
+          return result.data?.message_id;
+        } catch (error) { if (attempt === 2) throw new Error(`飞书卡片未发送：${error.message}`); await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); }
+      }
+    },
+    patchCard: async (messageId, card) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const result = await client.im.v1.message.patch({ path: { message_id: messageId }, data: { content: JSON.stringify(card) } });
+          if (result.code !== 0) throw new Error(`飞书卡片更新失败 ${result.code}: ${result.msg}`);
+          log('feishu_card_patched', { messageId });
+          return;
+        } catch (error) { if (attempt === 1) throw error; await new Promise(r => setTimeout(r, 600)); }
       }
     },
   });
