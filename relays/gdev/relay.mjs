@@ -266,11 +266,13 @@ async function executeTurn(run, promptText) {
     const val = trimmed.slice('/server'.length).trim();
     if (!val || val === 'off') {
       prefs.noMention = true;
+      prefs.autoPausedMention = false;
       savePrefs(prefs);
       return finishTurn(run, 'completed', '已关闭 @MCP 自动附加（纯聊天模式）。');
     }
     prefs.server = val;
     prefs.noMention = false;
+    prefs.autoPausedMention = false;
     savePrefs(prefs);
     return finishTurn(run, 'completed', `已开启 MCP：@${prefs.server}。`);
   }
@@ -283,12 +285,12 @@ async function executeTurn(run, promptText) {
         run,
         'completed',
         [
-          `当前模型：${prefs.mode}，思考等级：${thinkLabel}`,
+          `当前模型：${prefs.mode}，思考等级：${thinkLabel}，MCP：${prefs.noMention || !prefs.server ? '暂停/关闭' : '@' + prefs.server}`,
           `用法：`,
-          `- /model auto（自动，调用远程 MCP 工具必需）`,
+          `- /model auto（自动，自动恢复 @MCP 工具调用）`,
           `- /model helium（日常帮助）`,
-          `- /model neon [low|medium|high]（或 低/中/高）`,
-          `- /model carbon [low|medium|high]（Ultra 专属代码/复杂工作）`,
+          `- /model neon [low|medium|high]（或 低/中/高，自动暂停 @MCP 走纯深度推理）`,
+          `- /model carbon [low|medium|high]（Ultra 专属代码/复杂工作，自动暂停 @MCP 走纯深度推理）`,
           `- /model low / medium / high（仅改当前手动模型的思考等级）`,
           `- /model keep（保持网页端当前选择不变）`,
         ].join('\n')
@@ -299,13 +301,22 @@ async function executeTurn(run, promptText) {
     }
     prefs.mode = parsed.mode;
     prefs.thinking = parsed.thinking;
-    savePrefs(prefs);
     const thinkLabel = prefs.thinking ? ({ low: '低 (low)', medium: '中 (medium)', high: '高 (high)' }[prefs.thinking] || prefs.thinking) : '默认';
     const notes = [`已切换模型：${prefs.mode}，思考等级：${thinkLabel}。`];
+    if (/^(Neon|Carbon)$/i.test(prefs.mode)) {
+      if (!prefs.noMention && prefs.server) {
+        prefs.noMention = true;
+        prefs.autoPausedMention = true;
+        notes.push(`已自动暂停 @${prefs.server}（走纯深度推理，避免网页端拒答）；需要调工具时切回 /model auto 会自动恢复。`);
+      }
+    } else if (prefs.mode === 'auto' && prefs.autoPausedMention) {
+      prefs.noMention = false;
+      prefs.autoPausedMention = false;
+      if (prefs.server) notes.push(`已自动恢复 @${prefs.server} 工具调用。`);
+    }
+    savePrefs(prefs);
     if (parsed.thinkingOnly && prefs.mode === 'auto') {
       notes.push('提示：当前处于 auto 模式，Gemini 网页端不显示手动思考等级；如需高思考深度请发 /model carbon high 或 /model neon high。');
-    } else if (!prefs.noMention && prefs.server && /^(Neon|Carbon)$/i.test(prefs.mode)) {
-      notes.push(`提示：${prefs.mode} 模式下带 @${prefs.server} 可能被网页端拒答；纯深度推理请先发 /server off，要调工具时再切回 /model auto。`);
     }
     return finishTurn(run, 'completed', notes.join('\n'));
   }
