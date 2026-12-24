@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { Bridge } from '../src/bridge.mjs';
+
+class FakeCodex extends EventEmitter {
+  constructor() {
+    super();
+    this.calls = [];
+    this.count = 0;
+    this.routed = new Set();
+  }
+  isRoutedThread(id) { return this.routed.has(id); }
+  async call(method, params) {
+    this.calls.push({ method, params });
+    if (method === 'thread/start') return { thread: { id: `thread-${++this.count}` } };
+    if (method === 'thread/resume') return { thread: { id: params.threadId, status: { type: 'idle' } } };
+    if (method === 'turn/start') return { turn: { id: `turn-${this.count}-${this.calls.length}` } };
+    if (method === 'thread/turns/list') return this.nativeTurns || { data: [], nextCursor: null };
+    return {};
+  }
+  respond() {}
+  reject() {}
+}
+
+function setupGroups(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-groups-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, 'bridge.json'),
+    JSON.stringify({ owner: { openId: 'ou_owner', chatId: 'dm' }, chats: {}, seen: {} })
+  );
+  const codex = new FakeCodex();
+  const texts = [];
+  const cards = [];
+  const patches = [];
+  let seq = 0;
+  const bridge = new Bridge({
+    codex,
+    stateDir: dir,
+    botId: 'ou_bot',
+    log: () => {},
+    send: async (chat, text, uuid, options) => {
+      const id = `msg_txt_${++seq}`;
+      texts.push({ id, chat, text, uuid, options });
+      return id;
+    },
+    sendCard: async (chat, card, uuid, options) => {
+      const id = `msg_card_${++seq}`;
+      cards.push({ id, chat, card, uuid, options });
+      return id;
+    },
+    patchCard: async (messageId, card) => {
+      patches.push({ messageId, card });
+    },
+  });
+  let msgSeq = 0;
+  const msg = (text, { chat = 'dm', chatType = 'p2p', sender = 'ou_owner', mentionBot = false, rootId = null, id = null } = {}) => ({
+    sender: { sender_type: 'user', sender_id: { open_id: sender } },
+    message: {
+      message_id: id || `m_${++msgSeq}`,
+      chat_id: chat,
+      chat_type: chatType,
+      message_type: 'text',
+      content: JSON.stringify({ text: mentionBot ? `@_user_1 ${text}` : text }),
+      mentions: mentionBot ? [{ key: '@_user_1', id: { open_id: 'ou_bot' } }] : [],
+      ...(rootId ? { root_id: rootId } : {}),
+      create_time: String(Date.now()),
+    },
+  });
+  return { bridge, codex, texts, cards, patches, msg, dir };
+}
+
+test('Scheme 1 Topic Group: one topic per isolated task with in-thread cards and zero-@ follow-ups', async t => {
+  const { bridge, codex, texts, cards, patches, msg } = setupGroups(t);
+  // Pre-create an existing DM session to verify cross-binding too
+  const gemini = bridge.createSession('dm', 'Gemini网页版');
+  gemini.id = 'gemini-dev';
+  bridge.sessions.dm['gemini-dev'] = gemini;
+  delete bridge.sessions.dm.default;
+  gemini.threadId = 'thread-gemini-shared';
+  bridge.select('dm', gemini);
+
+  // Enable topic mode in a topic group (requires @bot first time)
+  await bridge.receive(msg('开启话题模式', { chat: 'grp_topic', chatType: 'group', mentionBot: true, id: 'setup_root' }));
+  assert.match(texts.at(-1).text, /已开启「话题群模式」/);
+  assert.equal(texts.at(-1).options?.replyTo, 'setup_root');
+  assert.equal(texts.at(-1).options?.replyInThread, true);
+
+  // Non-owner messages are still strictly ignored even with autoReply enabled!
+  await bridge.receive(msg('我是路人', { chat: 'grp_topic', chatType: 'group', sender: 'ou_stranger', id: 'stranger_topic' }));
+  assert.equal(cards.length, 0);
+
+  // Topic 1: Owner starts a new top-level topic WITHOUT @bot -> auto-creates dedicated session & replies in-thread!
+  await bridge.receive(msg('重构构建脚本', { chat: 'grp_topic', chatType: 'group', id: 'topic_1' }));
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].chat, 'grp_topic');
+  assert.equal(cards[0].options?.replyTo, 'topic_1');
+  assert.equal(cards[0].options?.replyInThread, true);
+  assert.equal(cards[0].card.header.template, 'blue');
+  const t1Thread = codex.calls.at(-1).params.threadId;
+
+  // Topic 2: Owner opens a second topic bound to existing DM session "gemini-dev"
+  await bridge.receive(msg('gemini-dev 看下 GPU', { chat: 'grp_topic', chatType: 'group', id: 'topic_2' }));
+  assert.equal(cards.length, 2);
+  assert.equal(cards[1].options?.replyTo, 'topic_2');
+  assert.equal(cards[1].options?.replyInThread, true);
+  assert.equal(codex.calls.at(-1).params.threadId, 'thread-gemini-shared');
+  assert.equal(codex.calls.at(-1).params.input[0].text, '看下 GPU');
+
+  // Complete Topic 1 -> because Topic 1's card is STILL at bottom of Topic 1 stream, fast completion flips it in-place to green!
+  await bridge.onNotification({ method: 'item/completed', params: { threadId: t1Thread, item: { type: 'agentMessage', phase: 'final_answer', text: '重构完成' } } });
+  await bridge.onNotification({ method: 'turn/completed', params: { threadId: t1Thread, turn: { status: 'completed' } } });
+  assert.equal(patches.at(-1).messageId, cards[0].id);
+  assert.equal(patches.at(-1).card.header.template, 'green');
+
+  // Follow-up reply inside Topic 2 (root_id = 'topic_2', NO @bot, NO prefix) routes straight to thread-gemini-shared!
+  await bridge.onNotification({ method: 'turn/completed', params: { threadId: 'thread-gemini-shared', turn: { status: 'completed' } } });
+  await bridge.receive(msg('继续查磁盘', { chat: 'grp_topic', chatType: 'group', rootId: 'topic_2', id: 'topic_2_r2' }));
+  assert.equal(codex.calls.at(-1).params.threadId, 'thread-gemini-shared');
+  assert.equal(codex.calls.at(-1).params.input[0].text, '继续查磁盘');
+  assert.equal(cards.at(-1).options?.replyTo, 'topic_2');
+});
+
+test('Scheme 2 Dedicated Group: 1:1 binding, zero-@ input, isolated cards, and native AGY reply routing', async t => {
+  const { bridge, codex, texts, cards, msg } = setupGroups(t);
+  const agy = bridge.createSession('dm', '本地AGY');
+  agy.id = 'agy-dev';
+  bridge.sessions.dm['agy-dev'] = agy;
+  delete bridge.sessions.dm.default;
+  agy.threadId = 'thread-agy-1';
+  codex.routed.add('thread-agy-1');
+  bridge.select('dm', agy);
+
+  // Bind dedicated group to existing DM session "agy-dev"
+  await bridge.receive(msg('绑定群 agy-dev', { chat: 'grp_agy', chatType: 'group', mentionBot: true }));
+  assert.match(texts.at(-1).text, /已绑定为【本地AGY · agy-dev】专属群/);
+
+  // Owner sends directly in dedicated group WITHOUT @bot -> routes to thread-agy-1 and sends card to grp_agy (NOT dm!)
+  await bridge.receive(msg('检查测试', { chat: 'grp_agy', chatType: 'group' }));
+  assert.equal(codex.calls.at(-1).params.threadId, 'thread-agy-1');
+  assert.equal(cards.at(-1).chat, 'grp_agy');
+  assert.equal(cards.at(-1).options, undefined);
+
+  // Native terminal progress/reply for agy-dev automatically routes to the bound dedicated group grp_agy!
+  bridge.nativeReplies['agy-dev'] = { threadId: 'thread-agy-1', turnId: 'turn-0' };
+  codex.nativeTurns = {
+    data: [
+      { id: 'turn-1', status: 'completed', completedAt: 1700000000, items: [{ type: 'agentMessage', phase: 'final_answer', text: '原生终端已完成' }] },
+      { id: 'turn-0', status: 'completed', completedAt: 1699999900, items: [] },
+    ],
+    nextCursor: null,
+  };
+  await bridge.pollNativeReplies();
+  assert.equal(cards.at(-1).chat, 'grp_agy');
+  assert.equal(cards.at(-1).card.header.template, 'green');
+  assert.ok(JSON.stringify(cards.at(-1).card).includes('原生终端已完成'));
+
+  // Unbinding restores @bot requirement
+  await bridge.receive(msg('解绑群', { chat: 'grp_agy', chatType: 'group' }));
+  assert.match(texts.at(-1).text, /已解除本群绑定/);
+  const beforeCalls = codex.calls.length;
+  await bridge.receive(msg('这条没有@应该被忽略', { chat: 'grp_agy', chatType: 'group' }));
+  assert.equal(codex.calls.length, beforeCalls);
+});

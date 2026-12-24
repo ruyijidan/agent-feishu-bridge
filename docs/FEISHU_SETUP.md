@@ -14,6 +14,7 @@
    - `im:message`（获取与发送单聊、群组消息）
    - `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息）
    - `im:message.group_at_msg:readonly`（读取群聊中 `@机器人` 的消息）
+   - `im:message.group_msg`（可选：开启后，在已绑定的话题群 / 项目专属群中无需每次 `@机器人`，直接发消息即可触发）
    - `im:message:send_as_bot`（以应用身份发消息）
    - `im:message:readonly`（用于引用消息原标签回查 `resolveReply`）
 

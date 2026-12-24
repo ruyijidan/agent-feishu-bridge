@@ -24,7 +24,13 @@ export const HELP = `Codex 执行服务已连接，项目在开发服务器上�
 执行模式：直接执行，不启用人工或模型审批
 回答 编号 你的答案：回答 Codex 的问题
 
-普通文字发给当前选中的会话；各会话独立保留上下文，可以同时执行。群聊中请 @ 机器人。`;
+群聊空间隔离（可叠加交互卡片）：
+/topic 或 开启话题模式：在话题群启用「一话题一任务」（新话题自动建会话或 绑定 <会话ID>）
+/bind <会话ID或名称> 或 绑定群 <会话ID或名称>：把普通群绑定为某任务专属群
+/bind 新建 <名称> 或 绑定群 新建 <名称>：新建独立会话并绑定到本群
+/unbind 或 解绑群：解除本群绑定；/group 或 群状态：查看当前群绑定
+
+普通文字发给当前选中的会话；各会话独立保留上下文，可以同时执行。未绑定群聊需 @ 机器人。`;
 
 export function extractText(message) {
   if (message.message_type !== 'text') return null;
@@ -43,6 +49,7 @@ export class Bridge {
     this.file = path.join(stateDir, 'bridge.json');
     this.state = readJson(this.file, { owner: null, chats: {}, seen: {} });
     this.sessions = this.state.sessions ||= {};
+    this.groupBindings = this.state.groupBindings ||= {};
     this.taskQueues = new Map();
     this.eventsFile = path.join(stateDir, 'terminal-events.json');
     this.terminalEvents = readJson(this.eventsFile, { next: 1, events: [] });
@@ -72,16 +79,65 @@ export class Bridge {
 
   safe(text) { return redact(text, [...this.secrets, this.pairing?.code]); }
   save() { writePrivate(this.file, this.state); }
-  send(chat, text, deliveryId, sessionId) {
+  streamKey(chat, replyTo) { return replyTo ? `${chat}:${replyTo}` : chat; }
+  deliveryTarget(run) {
+    return {
+      chat: run.replyChat || run.chat,
+      replyTo: run.replyTo || null,
+      replyInThread: Boolean(run.replyInThread),
+    };
+  }
+  findBoundTargetForSession(sourceChat, sessionId) {
+    let topicFallback = null;
+    for (const [groupChat, binding] of Object.entries(this.groupBindings || {})) {
+      if (binding.mode === 'dedicated' && binding.sourceChat === sourceChat && binding.sessionId === sessionId) {
+        return { chat: groupChat, replyTo: null, replyInThread: false };
+      }
+      if (binding.mode === 'topic' && binding.topics) {
+        for (const [rootId, ref] of Object.entries(binding.topics)) {
+          if (ref.sourceChat === sourceChat && ref.sessionId === sessionId) {
+            topicFallback = { chat: groupChat, replyTo: rootId, replyInThread: true };
+          }
+        }
+      }
+    }
+    return topicFallback;
+  }
+  findSessionAcrossChats(preferredChat, selector) {
+    const ownerChat = this.state.owner?.chatId;
+    const candidates = [preferredChat, ...(ownerChat && ownerChat !== preferredChat ? [ownerChat] : [])].filter(Boolean);
+    for (const c of candidates) {
+      const hit = this.findSession(c, selector);
+      if (hit) return { sourceChat: c, session: hit };
+    }
+    return null;
+  }
+  createUniqueSession(chat, rawName, { select = false } = {}) {
+    const sessions = this.ensureSessions(chat);
+    const base = (String(rawName || '').replace(/\s+/g, ' ').trim().slice(0, 24) || `话题${Object.keys(sessions).length + 1}`);
+    let name = base;
+    let n = 2;
+    while (Object.values(sessions).some(x => x.name === name)) {
+      name = `${base.slice(0, 20)}-${n++}`;
+    }
+    const id = Object.keys(sessions).length ? crypto.randomBytes(4).toString('hex') : 'default';
+    const session = { id, name, threadId: null, executorId: this.executorId, createdAt: new Date().toISOString() };
+    sessions[id] = session;
+    if (select) this.select(chat, session); else this.save();
+    return session;
+  }
+  send(chat, text, deliveryId, sessionId, options = null) {
     // Preserve ordering without blocking receipt of stop/approval commands.
     const previous = this.sendQueues.get(chat) || Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
       const chunks = splitText(this.safe(text)); const ids = [];
       for (let index = 0; index < chunks.length; index++) {
         const uuid = deliveryId ? crypto.createHash('sha256').update(`${deliveryId}:${index}`).digest('hex').slice(0,32) : undefined;
-        const result = await this.sendRaw(chat, chunks[index], uuid);
+        const result = options?.replyTo
+          ? await this.sendRaw(chat, chunks[index], uuid, options)
+          : await this.sendRaw(chat, chunks[index], uuid);
         const messageId = typeof result === 'string' ? result : result?.messageId;
-        if (messageId) this.lastChatMessageId.set(chat, messageId);
+        if (messageId) this.lastChatMessageId.set(this.streamKey(chat, options?.replyTo), messageId);
         if (messageId && sessionId) {
           (this.state.messageRoutes ||= {})[messageId] = { chat, sessionId, at: Date.now() };
           ids.push(messageId);
@@ -139,13 +195,15 @@ export class Bridge {
     this.terminalEvents.events = this.terminalEvents.events.slice(-300);
     writePrivate(this.eventsFile, this.terminalEvents);
   }
-  sendCard(chat, card, deliveryId, sessionId) {
+  sendCard(chat, card, deliveryId, sessionId, options = null) {
     const previous = this.sendQueues.get(chat) || Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
       const uuid = deliveryId ? crypto.createHash('sha256').update(`${deliveryId}:card`).digest('hex').slice(0, 32) : undefined;
-      const result = await this.sendCardRaw(chat, card, uuid);
+      const result = options?.replyTo
+        ? await this.sendCardRaw(chat, card, uuid, options)
+        : await this.sendCardRaw(chat, card, uuid);
       const messageId = typeof result === 'string' ? result : result?.messageId;
-      if (messageId) this.lastChatMessageId.set(chat, messageId);
+      if (messageId) this.lastChatMessageId.set(this.streamKey(chat, options?.replyTo), messageId);
       if (messageId && sessionId) {
         (this.state.messageRoutes ||= {})[messageId] = { chat, sessionId, at: Date.now() };
         this.state.messageRoutes = Object.fromEntries(Object.entries(this.state.messageRoutes).filter(([, r]) => Date.now() - r.at < 7 * 86400000).slice(-4000));
@@ -172,12 +230,14 @@ export class Bridge {
     return next;
   }
   async sendRun(run, text, deliveryId) {
+    const target = this.deliveryTarget(run);
     const message = `【${this.label(run)} · ${run.sessionId || 'default'}】\n${text}`;
-    await this.send(run.chat, message, deliveryId, run.sessionId);
+    await this.send(target.chat, message, deliveryId, run.sessionId, target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null);
     this.recordTerminalEvent(run, text);
   }
   async upsertProgressCard(run, summary, { forceNew = false, deliveryId = undefined } = {}) {
     if (!this.sendCardRaw) return this.sendRun(run, summary, deliveryId);
+    const target = this.deliveryTarget(run);
     this.recordTerminalEvent(run, summary);
     const elapsedMs = run.started ? Math.max(0, Date.now() - run.started) : 0;
     const { card } = buildTaskCard({
@@ -190,10 +250,11 @@ export class Bridge {
       promptPreview: this.safe(run.promptPreview || ''),
     });
     if (!forceNew && run.statusCardId && this.patchCardRaw) {
-      await this.patchCard(run.chat, run.statusCardId, card);
+      await this.patchCard(target.chat, run.statusCardId, card);
       return run.statusCardId;
     }
-    const id = await this.sendCard(run.chat, card, deliveryId, run.sessionId);
+    const opts = target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null;
+    const id = await this.sendCard(target.chat, card, deliveryId, run.sessionId, opts);
     if (id) run.statusCardId = id;
     return id;
   }
@@ -213,10 +274,12 @@ export class Bridge {
     else if (!finalBody) finalBody = '任务已结束，未返回文字结果。';
     this.recordTerminalEvent(run, finalBody);
 
+    const target = this.deliveryTarget(run);
+    const opts = target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null;
     const elapsedMs = run.started ? Math.max(1000, Date.now() - run.started) : 0;
     const cardId = run.statusCardId;
     run.statusCardId = null;
-    const isAtBottom = Boolean(cardId && this.lastChatMessageId.get(run.chat) === cardId);
+    const isAtBottom = Boolean(cardId && this.lastChatMessageId.get(this.streamKey(target.chat, target.replyTo)) === cardId);
     const fitsInCard = Buffer.byteLength(finalBody) <= MAX_CARD_BODY_BYTES;
     const flipOnly = status === 'completed' && isAtBottom && elapsedMs < 8000 && fitsInCard;
 
@@ -230,7 +293,7 @@ export class Bridge {
         tools: run.tools || 0,
         promptPreview: this.safe(run.promptPreview || ''),
       });
-      await this.patchCard(run.chat, cardId, card);
+      await this.patchCard(target.chat, cardId, card);
       return;
     }
 
@@ -249,7 +312,7 @@ export class Bridge {
         tools: run.tools || 0,
         promptPreview: this.safe(run.promptPreview || ''),
       });
-      await this.patchCard(run.chat, cardId, compactCard);
+      await this.patchCard(target.chat, cardId, compactCard);
     }
 
     const { card: finalCard, truncated } = buildTaskCard({
@@ -261,13 +324,14 @@ export class Bridge {
       tools: run.tools || 0,
       promptPreview: this.safe(run.promptPreview || ''),
     });
-    await this.sendCard(run.chat, finalCard, deliveryId, run.sessionId);
+    await this.sendCard(target.chat, finalCard, deliveryId, run.sessionId, opts);
     if (truncated) {
       await this.send(
-        run.chat,
+        target.chat,
         `【${this.label(run)} · ${run.sessionId || 'default'}】（完整输出）\n${finalBody}`,
         deliveryId ? `${deliveryId}:full` : undefined,
-        run.sessionId
+        run.sessionId,
+        opts
       );
     }
   }
@@ -301,8 +365,12 @@ export class Bridge {
       if (this.sendCardRaw) {
         const existing = this.nativeProgressCards.get(session.id);
         const sameTurn = existing && existing.turnId === progress.turnId;
+        const bound = this.findBoundTargetForSession(chat, session.id);
         const synthRun = {
           chat,
+          replyChat: bound?.chat || chat,
+          replyTo: bound?.replyTo || null,
+          replyInThread: Boolean(bound?.replyInThread),
           sessionId: session.id,
           name: session.name,
           started: sameTurn ? existing.startedAt : Date.now(),
@@ -353,8 +421,12 @@ export class Bridge {
       if (this.sendCardRaw) {
         const nativeCard = this.nativeProgressCards.get(session.id);
         this.nativeProgressCards.delete(session.id);
+        const bound = this.findBoundTargetForSession(chat, session.id);
         const synthRun = {
           chat,
+          replyChat: bound?.chat || chat,
+          replyTo: bound?.replyTo || null,
+          replyInThread: Boolean(bound?.replyInThread),
           sessionId: session.id,
           name: session.name,
           started: nativeCard?.startedAt || 0,
@@ -368,9 +440,10 @@ export class Bridge {
           deliveryId: `native-turn:${chat}:${threadId}:${turn.id}`,
         });
       } else {
+        const bound = this.findBoundTargetForSession(chat, session.id);
         if (turn.status === 'failed') answers.push('任务失败：' + (turn.error?.message || '未知错误'));
         else if (turn.status === 'interrupted') answers.push('任务已中断。');
-        await this.sendRun({ chat, sessionId: session.id, name: session.name },
+        await this.sendRun({ chat, replyChat: bound?.chat || chat, replyTo: bound?.replyTo || null, replyInThread: Boolean(bound?.replyInThread), sessionId: session.id, name: session.name },
           answers.join('\n\n') || '任务已结束，Codex 未返回文字结果。', `native-turn:${chat}:${threadId}:${turn.id}`);
       }
       const next = { ...this.nativeReplies, [session.id]: { ...this.nativeReplies[session.id], threadId, turnId: turn.id } };
@@ -599,12 +672,162 @@ export class Bridge {
       return;
     }
     if (!this.isOwner(data)) return;
-    if (m.chat_type !== 'p2p' && !(m.mentions || []).some(x => x.id?.open_id === this.botId)) return;
     const chat = m.chat_id;
+    const isGroup = m.chat_type !== 'p2p';
+    let groupBinding = isGroup ? this.groupBindings[chat] : null;
+    const mentioned = (m.mentions || []).some(x => x.id?.open_id === this.botId);
+    if (isGroup && !mentioned && !groupBinding?.autoReply) return;
     if (text === null) { await this.send(chat, '当前版本支持文字指令。请把任务或报错以文字发送。'); return; }
     if (!text) return;
-    this.log('message_received', { chat, messageId: m.message_id });
+    this.log('message_received', { chat, messageId: m.message_id, rootId: m.root_id || undefined, groupMode: groupBinding?.mode || undefined });
     if (/^(?:\/help|帮助)$/i.test(text)) return this.send(chat, HELP);
+
+    // Group binding management commands (Scheme 1 Topic Group & Scheme 2 Dedicated Project Group)
+    if (isGroup) {
+      let gMatch;
+      if (/^(?:\/topic|开启话题模式)$/i.test(text)) {
+        const existingTopics = groupBinding?.mode === 'topic' ? (groupBinding.topics || {}) : {};
+        this.groupBindings[chat] = { mode: 'topic', autoReply: true, topics: existingTopics };
+        this.save();
+        const rOpts = { replyTo: m.root_id || m.message_id, replyInThread: true };
+        return this.send(chat, '✅ 本群已开启「话题群模式」（一话题一任务，仅 Owner 免 @）。\n• 发新话题写任务：自动创建独立会话并在话题内用卡片回复\n• 新话题发「绑定 <会话ID或名称>」：将该话题绑定到已有会话（如 gemini-36、agy-36）\n• 在话题内直接回复即续聊，发送「停止」可中断本话题任务', undefined, undefined, rOpts);
+      }
+      if ((gMatch = text.match(/^(?:\/bind|绑定群)\s+(.+)$/i))) {
+        const arg = gMatch[1].trim();
+        const newMatch = arg.match(/^(?:新建|new)\s+(.+)$/i);
+        let sourceChat = chat;
+        let boundSession;
+        if (newMatch) {
+          boundSession = this.createUniqueSession(chat, newMatch[1].trim(), { select: true });
+        } else {
+          const found = this.findSessionAcrossChats(chat, arg);
+          if (!found) return this.send(chat, `找不到会话「${arg}」。可先在私聊发「会话列表」查看，或发「绑定群 新建 ${arg}」创建专属会话。`);
+          sourceChat = found.sourceChat;
+          boundSession = found.session;
+        }
+        this.groupBindings[chat] = { mode: 'dedicated', autoReply: true, sourceChat, sessionId: boundSession.id };
+        this.save();
+        return this.send(chat, `✅ 本群已绑定为【${boundSession.name} · ${boundSession.id}】专属群（免 @，仅 Owner 生效）。\n之后在本群直接打字即可对话，该会话的状态卡片与结果都会推送到这里。`, undefined, boundSession.id);
+      }
+      if (/^(?:\/unbind|解绑群)$/i.test(text)) {
+        delete this.groupBindings[chat];
+        this.save();
+        return this.send(chat, '已解除本群绑定（恢复为普通群，需 @ 机器人触发）。');
+      }
+      if (/^(?:\/group|群状态)$/i.test(text)) {
+        if (!groupBinding) return this.send(chat, '本群尚未绑定。可发送「开启话题模式」或「绑定群 <会话ID/名称>」。');
+        if (groupBinding.mode === 'dedicated') {
+          const sObj = this.sessions[groupBinding.sourceChat]?.[groupBinding.sessionId];
+          return this.send(chat, `当前模式：项目专属群（免 @）\n绑定会话：${sObj ? `${sObj.name} [${sObj.id}]` : groupBinding.sessionId}`);
+        }
+        const topicCount = Object.keys(groupBinding.topics || {}).length;
+        return this.send(chat, `当前模式：话题群模式（一话题一任务，免 @）\n已登记话题数：${topicCount}`, undefined, undefined, m.root_id ? { replyTo: m.root_id, replyInThread: true } : null);
+      }
+
+      // Scheme 1: Topic Group routing (every top-level message / root_id is an isolated task thread!)
+      if (groupBinding?.mode === 'topic') {
+        const rootId = m.root_id || m.message_id;
+        const replyOpts = { replyTo: rootId, replyInThread: true };
+        groupBinding.topics ||= {};
+        let ref = groupBinding.topics[rootId];
+
+        if (/^(?:\/unbind-topic|解绑话题)$/i.test(text)) {
+          delete groupBinding.topics[rootId];
+          this.save();
+          return this.send(chat, '已解除当前话题的会话绑定。', undefined, undefined, replyOpts);
+        }
+
+        const bindTopicMatch = text.match(/^(?:\/bind|绑定)\s+(.+)$/i);
+        if (bindTopicMatch) {
+          const arg = bindTopicMatch[1].trim();
+          const found = this.findSessionAcrossChats(chat, arg);
+          if (!found) return this.send(chat, `找不到会话「${arg}」。可发「绑定 <会话ID或名称>」，或直接发任务自动建新会话。`, undefined, undefined, replyOpts);
+          groupBinding.topics[rootId] = { sourceChat: found.sourceChat, sessionId: found.session.id };
+          this.save();
+          return this.send(chat, `✅ 本话题已绑定到【${found.session.name} · ${found.session.id}】。之后在本话题直接发消息即可。`, undefined, found.session.id, replyOpts);
+        }
+
+        let topicSession = ref ? this.sessions[ref.sourceChat]?.[ref.sessionId] : null;
+        let topicSourceChat = ref?.sourceChat || chat;
+        if (!topicSession) {
+          // Check if opening topic prefixed an existing DM session (e.g. "gemini-36 看下GPU")
+          const ownerChat = this.state.owner?.chatId;
+          let addressedExisting = null;
+          if (ownerChat) {
+            try { addressedExisting = this.addressedSession(ownerChat, text); } catch {}
+          }
+          if (addressedExisting) {
+            topicSourceChat = ownerChat;
+            topicSession = addressedExisting.session;
+            groupBinding.topics[rootId] = { sourceChat: topicSourceChat, sessionId: topicSession.id };
+            this.save();
+            text = addressedExisting.text;
+            if (!text) return this.send(chat, `✅ 本话题已绑定到【${topicSession.name} · ${topicSession.id}】。`, undefined, topicSession.id, replyOpts);
+          } else {
+            topicSourceChat = chat;
+            topicSession = this.createUniqueSession(chat, text, { select: false });
+            groupBinding.topics[rootId] = { sourceChat: topicSourceChat, sessionId: topicSession.id };
+            this.save();
+          }
+        }
+
+        let tMatch;
+        if ((tMatch = text.match(/^(?:\/rename|重命名)\s+(.+)$/i))) {
+          const newName = tMatch[1].trim();
+          if (newName.length > 60) return this.send(chat, '名称须不超过60字。', undefined, topicSession.id, replyOpts);
+          topicSession.name = newName;
+          this.save();
+          return this.send(chat, `当前话题会话已重命名为：${newName} [${topicSession.id}]。`, undefined, topicSession.id, replyOpts);
+        }
+        if (/^(?:\/stop|停止)$/i.test(text)) {
+          const run = this.runtime.get(this.key(topicSourceChat, topicSession.id));
+          if (!run?.busy) return this.send(chat, '当前话题没有运行中的轮次。', undefined, topicSession.id, replyOpts);
+          run.replyChat = chat; run.replyTo = rootId; run.replyInThread = true;
+          if (!run.turnId) { run.cancelWhenStarted = true; return this.sendRun(run, '已请求停止，任务启动后立即中断。'); }
+          await this.codex.call('turn/interrupt', { threadId: run.threadId, turnId: run.turnId });
+          return this.sendRun(run, '已请求中断。已执行的修改会保留。');
+        }
+        if (/^(?:\/status|状态)$/i.test(text)) {
+          const run = this.runtime.get(this.key(topicSourceChat, topicSession.id));
+          return this.send(chat, `话题会话：${topicSession.name} [${topicSession.id}]\n运行状态：${run?.busy ? '执行中' : '空闲'}\n线程：${topicSession.threadId || '尚未创建'}`, undefined, topicSession.id, replyOpts);
+        }
+        if (!this.canHandleSession(topicSession)) return this.send(chat, '该会话所在执行端当前不可用，旧上下文仍保留。', undefined, topicSession.id, replyOpts);
+        this.log('task_routed', { chat, messageId: m.message_id, rootId, sessionId: topicSession.id, threadId: topicSession.threadId, routing: 'topic' });
+        return this.enqueueTask(topicSourceChat, topicSession, text, m.message_id, { replyChat: chat, replyTo: rootId, replyInThread: true });
+      }
+
+      // Scheme 2: Dedicated Project Group routing (entire group 1:1 bound to one session!)
+      if (groupBinding?.mode === 'dedicated') {
+        const dSourceChat = groupBinding.sourceChat;
+        const dSession = this.sessions[dSourceChat]?.[groupBinding.sessionId];
+        if (!dSession) {
+          return this.send(chat, `本群绑定的会话 [${groupBinding.sessionId}] 已不存在，请发「绑定群 <会话ID>」重新绑定或「解绑群」。`);
+        }
+        let dMatch;
+        if ((dMatch = text.match(/^(?:\/rename|重命名)\s+(.+)$/i))) {
+          const newName = dMatch[1].trim();
+          if (newName.length > 60) return this.send(chat, '名称须不超过60字。');
+          dSession.name = newName;
+          this.save();
+          return this.send(chat, `专属群会话已重命名为：${newName} [${dSession.id}]。`, undefined, dSession.id);
+        }
+        if (/^(?:\/stop|停止)$/i.test(text)) {
+          const run = this.runtime.get(this.key(dSourceChat, dSession.id));
+          if (!run?.busy) return this.send(chat, '本群绑定会话没有运行中的轮次。', undefined, dSession.id);
+          run.replyChat = chat; run.replyTo = null; run.replyInThread = false;
+          if (!run.turnId) { run.cancelWhenStarted = true; return this.sendRun(run, '已请求停止，任务启动后立即中断。'); }
+          await this.codex.call('turn/interrupt', { threadId: run.threadId, turnId: run.turnId });
+          return this.sendRun(run, '已请求中断。已执行的修改会保留。');
+        }
+        if (/^(?:\/status|状态)$/i.test(text)) {
+          const run = this.runtime.get(this.key(dSourceChat, dSession.id));
+          return this.send(chat, `专属群会话：${dSession.name} [${dSession.id}]\n运行状态：${run?.busy ? '执行中' : '空闲'}\n线程：${dSession.threadId || '尚未创建'}`, undefined, dSession.id);
+        }
+        if (!this.canHandleSession(dSession)) return this.send(chat, '该会话所在执行端当前不可用，旧上下文仍保留。', undefined, dSession.id);
+        this.log('task_routed', { chat, messageId: m.message_id, sessionId: dSession.id, threadId: dSession.threadId, routing: 'dedicated_group' });
+        return this.enqueueTask(dSourceChat, dSession, text, m.message_id, { replyChat: chat, replyTo: null, replyInThread: false });
+      }
+    }
     this.ensureSessions(chat);
     let routing = 'selected';
     let addressed;
@@ -705,10 +928,10 @@ export class Bridge {
     return this.enqueueTask(chat, session, text, m.message_id);
   }
 
-  enqueueTask(chat, session, text, messageId) {
+  enqueueTask(chat, session, text, messageId, replyTarget = null) {
     const key = this.key(chat, session.id);
     const previous = this.taskQueues.get(key) || Promise.resolve();
-    const next = previous.catch(() => {}).then(() => this.startOrSteer(chat, session, text, messageId));
+    const next = previous.catch(() => {}).then(() => this.startOrSteer(chat, session, text, messageId, replyTarget));
     this.taskQueues.set(key, next);
     next.finally(() => { if (this.taskQueues.get(key) === next) this.taskQueues.delete(key); }).catch(() => {});
     return next;
@@ -748,12 +971,17 @@ export class Bridge {
     }
   }
 
-  async startOrSteer(chat, session, text, messageId) {
+  async startOrSteer(chat, session, text, messageId, replyTarget = null) {
     const now = Date.now();
     const runtimeKey = this.key(chat, session.id);
     const input = [{ type: 'text', text }];
     const current = this.runtime.get(runtimeKey);
     if (current?.busy) {
+      if (replyTarget?.replyChat) {
+        current.replyChat = replyTarget.replyChat;
+        current.replyTo = replyTarget.replyTo || null;
+        current.replyInThread = Boolean(replyTarget.replyInThread);
+      }
       let turnId;
       try {
         turnId = await this.steerActiveTurn(current, input, messageId);
@@ -766,7 +994,23 @@ export class Bridge {
         return { accepted: true, mode: 'steered', threadId: current.threadId, turnId };
       }
     }
-    const run = { chat, sessionId: session.id, name: session.name, threadId: session.threadId, turnId: null, busy: true, started: now, lastProgress: 0, finals: [], tools: 0, statusCardId: null, promptPreview: text.replace(/\s+/g, ' ').trim().slice(0, 100) };
+    const run = {
+      chat,
+      replyChat: replyTarget?.replyChat || chat,
+      replyTo: replyTarget?.replyTo || null,
+      replyInThread: Boolean(replyTarget?.replyInThread),
+      sessionId: session.id,
+      name: session.name,
+      threadId: session.threadId,
+      turnId: null,
+      busy: true,
+      started: now,
+      lastProgress: 0,
+      finals: [],
+      tools: 0,
+      statusCardId: null,
+      promptPreview: text.replace(/\s+/g, ' ').trim().slice(0, 100),
+    };
     this.runtime.set(runtimeKey, run);
     let startRequested = false;
     try {
@@ -881,8 +1125,10 @@ export class Bridge {
     const qText = `需要你的回答（${id}）：\n${questions}\n\n回复：回答 ${id} 你的答案\n多个问题请按顺序用“ | ”分隔。`;
     if (this.sendCardRaw) {
       this.recordTerminalEvent(run, qText);
+      const target = this.deliveryTarget(run);
+      const opts = target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null;
       const { card } = buildTaskCard({ label: this.label(run), sessionId: run.sessionId || 'default', status: 'attention', body: this.safe(qText) });
-      await this.sendCard(run.chat, card, undefined, run.sessionId);
+      await this.sendCard(target.chat, card, undefined, run.sessionId, opts);
     } else {
       await this.sendRun(run, qText);
     }

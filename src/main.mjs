@@ -94,24 +94,28 @@ try {
         return typeof body.text === 'string' ? body.text : null;
       } finally { clearTimeout(timer); }
     },
-    send: async (chat, text, deliveryId) => {
+    send: async (chat, text, deliveryId, options = {}) => {
       const uuid = deliveryId || crypto.randomUUID();
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const result = await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type: 'text', content: JSON.stringify({ text }), uuid } });
+          const result = options?.replyTo
+            ? await client.im.v1.message.reply({ path: { message_id: options.replyTo }, data: { msg_type: 'text', content: JSON.stringify({ text }), reply_in_thread: Boolean(options.replyInThread), uuid } })
+            : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type: 'text', content: JSON.stringify({ text }), uuid } });
           if (result.code !== 0) throw new Error(`飞书发送失败 ${result.code}: ${result.msg}`);
-          log('feishu_message_sent', { chat, messageId: result.data?.message_id });
+          log('feishu_message_sent', { chat, messageId: result.data?.message_id, replyTo: options?.replyTo || undefined });
           return result.data?.message_id;
         } catch (error) { if (attempt === 2) throw new Error(`飞书消息未发送：${error.message}`); await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); }
       }
     },
-    sendCard: async (chat, card, deliveryId) => {
+    sendCard: async (chat, card, deliveryId, options = {}) => {
       const uuid = deliveryId || crypto.randomUUID();
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          const result = await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type: 'interactive', content: JSON.stringify(card), uuid } });
+          const result = options?.replyTo
+            ? await client.im.v1.message.reply({ path: { message_id: options.replyTo }, data: { msg_type: 'interactive', content: JSON.stringify(card), reply_in_thread: Boolean(options.replyInThread), uuid } })
+            : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type: 'interactive', content: JSON.stringify(card), uuid } });
           if (result.code !== 0) throw new Error(`飞书卡片发送失败 ${result.code}: ${result.msg}`);
-          log('feishu_card_sent', { chat, messageId: result.data?.message_id });
+          log('feishu_card_sent', { chat, messageId: result.data?.message_id, replyTo: options?.replyTo || undefined });
           return result.data?.message_id;
         } catch (error) { if (attempt === 2) throw new Error(`飞书卡片未发送：${error.message}`); await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); }
       }
