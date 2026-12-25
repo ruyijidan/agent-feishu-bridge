@@ -81,7 +81,7 @@
 - **Gemini 多任务话题群（推荐，一话题 = 一条 `Gemini.app` 对话，支持并发）**：
   - 在 `gdev-thread.route.json` 中配置 `"threadPrefix": "gdev:"`，并在飞书原生话题群发送 `/topic gemini`（或通过 `bridge/group/bind` 传入 `defaultThreadPrefix: "gdev:"`）；
   - 群内每发 1 条新话题会自动分配独立线程 `gdev:<rootId>`，中继持短 UI 锁（~2–4 秒）提交到 `Gemini.app` 后立即释放，可连续开启多个话题让 Gemini 云端并发执行；
-  - 后台巡检侧边栏全部任务状态（`running` / `needs_attention` / `completed` / 新增置顶）：在网页版或 `Gemini.app` 多开的任务一旦完成或等待工具授权，已有话题自动推回原话题，尚未建话题则自动在群内新起一条顶层话题卡片并绑定，点进回复即可续聊（遇授权弹窗可直接回复 `允许` / `始终允许` / `拒绝`）。
+  - **永久 `conv_id` 绑定 + 自动 `🔧 ` 前缀 + 仅 MCP 任务同步过滤**：底层绑定每条对话不变的 `conv_id`（不因 Gemini 生成或修改标题而失联）；凡触发过 MCP 工具或从飞书发起的任务，自动通过 `gdev-ax rename` 加上 `🔧 ` 前缀（网页与 App 左侧栏同步区分）；默认开启 `/sync mcp`，日常闲聊不推送到工作话题群（可发 `/sync all` / `/sync off` 或 `/prefix <前缀|off>` / `/gsessions mcp` 调整）。
 - **单群兼容模式（`native-replies.json`）**：
   - `relays/gdev/relay.mjs` 将已完成轮次与窗口基线持久化到 `${BRIDGE_STATE_DIR}/${GDEV_ROUTE_NAME}-turns.json`（首次启动自动写入锚点 `gdev-anchor-init`），在 `native-replies.json` 中登记对应 `sessionId`、`threadId` 与 `turnId: "gdev-anchor-init"` 后，你在 Mac `Gemini.app` 或终端 `gdev` 里直接发起的新对话与回复都会自动推送通知到绑定的飞书专属群（仅点击侧边栏浏览旧对话时静默学习基线，不重复刷屏）。
   - 飞书内可随时发送 `/sync off` / `/sync on` 暂停或恢复本机自动同步。

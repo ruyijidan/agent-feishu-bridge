@@ -424,6 +424,11 @@ export class Bridge {
         matchedSession = s;
         break;
       }
+      if (ev.convId && ref.convId === ev.convId) {
+        matchedRootId = rootId;
+        matchedSession = s;
+        break;
+      }
       if (!matchedRootId && (ref.geminiTitle === title || s.name === title)) {
         matchedRootId = rootId;
         matchedSession = s;
@@ -475,9 +480,9 @@ export class Bridge {
     if (newRootId) {
       const newThreadId = `${prefix}${newRootId}`;
       session.threadId = newThreadId;
-      binding.topics[newRootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title };
+      binding.topics[newRootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title, ...(ev.convId ? { convId: ev.convId } : {}) };
       this.save();
-      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, geminiTitle: title }, 8000).catch(() => {});
+      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, convId: ev.convId || '', geminiTitle: title }, 8000).catch(() => {});
       if (truncated) {
         await this.send(groupChat, `【${title} · ${session.id}】（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, session.id, { replyTo: newRootId, replyInThread: true });
       }
