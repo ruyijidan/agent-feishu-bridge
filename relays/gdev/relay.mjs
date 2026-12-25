@@ -32,8 +32,8 @@ const DEFAULT_MCP_PREFIX = process.env.GDEV_MCP_PREFIX ?? '🔧 ';
 const MAX_TURNS_PER_THREAD = 40;
 const MAX_SEEN_CHATS = 120;
 const MAX_PENDING_EVENTS = 60;
-const IDLE_MONITOR_MS = 10_000;
-const BUSY_MONITOR_MS = 5_000;
+const IDLE_MONITOR_MS = 4_000;
+const BUSY_MONITOR_MS = 2_500;
 const BACKOFF_MONITOR_MS = 30_000;
 const HEARTBEAT_PROGRESS_MS = 25_000;
 
@@ -59,6 +59,86 @@ function ownsThreadId(threadId) {
 
 function isTopicThread(threadId) {
   return Boolean(gdevThreadPrefix && typeof threadId === 'string' && threadId.startsWith(gdevThreadPrefix) && threadId !== `${gdevThreadPrefix}control`);
+}
+
+const TRUSTED_MCP_TOOL_NAMES = new Set([
+  'list projects',
+  'list dir',
+  'read files',
+  'search text',
+  'edit files',
+  'create file',
+  'delete file',
+  'git read',
+  'git write',
+  'git push',
+  'project check',
+  'job start',
+  'job status',
+  'job log',
+  'job list',
+  'job stop',
+  'read image',
+  'shell exec',
+  'ego browser',
+]);
+
+function normalizeToolToken(s) {
+  return String(s || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_\-]+/g, ' ')
+    .replace(/\s+/g, ' ');
+}
+
+function extractPermissionPromptInfo(insp) {
+  const candidates = [];
+  if (typeof insp?.permission_prompt === 'string' && insp.permission_prompt.trim()) {
+    candidates.push(insp.permission_prompt.trim());
+  }
+  if (Array.isArray(insp?.permission_texts)) {
+    for (const t of insp.permission_texts) {
+      if (typeof t === 'string' && t.trim()) candidates.push(t.trim());
+    }
+  }
+  if (Array.isArray(insp?.permission_buttons)) {
+    for (const b of insp.permission_buttons) {
+      for (const field of [b?.desc, b?.help, b?.title]) {
+        const txt = String(field || '').trim();
+        if (txt && /要允许\s*Gemini|Allow\s*Gemini|Let\s*Gemini/i.test(txt)) {
+          candidates.push(txt);
+        }
+      }
+    }
+  }
+  const promptText = candidates[0] || '';
+  let toolName = '';
+  for (const txt of candidates) {
+    const m =
+      txt.match(/[“"「『']([^”"」』']{1,64})[”"」』']/) ||
+      txt.match(/(?:使用|use)\s+([A-Za-z0-9_.\-\u4e00-\u9fff ]{1,48}?)(?:吗|\?|$)/i);
+    if (m && m[1]) {
+      toolName = m[1].trim();
+      break;
+    }
+  }
+  return { promptText, toolName };
+}
+
+function evaluatePermissionPrompt(insp, prefs, { isFeishuRun = false } = {}) {
+  const { promptText, toolName } = extractPermissionPromptInfo(insp);
+  const normTool = normalizeToolToken(toolName);
+  const normServer = normalizeToolToken(prefs?.server || '');
+  const matchesKnownTool = Boolean(
+    normTool && (TRUSTED_MCP_TOOL_NAMES.has(normTool) || (normServer && normTool === normServer))
+  );
+  if (matchesKnownTool) {
+    return { trusted: true, promptText, toolName };
+  }
+  if (!normTool && isFeishuRun) {
+    return { trusted: true, promptText, toolName: prefs?.server || 'MCP' };
+  }
+  return { trusted: false, promptText, toolName };
 }
 
 function sleep(ms) {
@@ -638,6 +718,7 @@ const subscribers = new Map();
 const inFlightRuns = new Map();
 const bgRunningByKey = new Map(); // key (convId || title) -> { convId, title, addedAt, lastPeekAt }
 const attentionAlerted = new Map(); // key -> timestampMs
+const autoApproveState = new Map(); // key -> { lastAt, count }
 let monitorRunning = false;
 let consecutiveAxErrors = 0;
 
@@ -763,7 +844,11 @@ async function ensureMcpPrefixInApp({ convId = '', title = '', restoreConvId = '
   return cleanTitle;
 }
 
-async function safePeekChat({ convId = '', title = '' }, { restoreConvId = '', restoreTitle = '' }, { approveMode = null } = {}) {
+async function safePeekChat(
+  { convId = '', title = '' },
+  { restoreConvId = '', restoreTitle = '' },
+  { approveMode = null, approveIfTrusted = false, prefs = null, isFeishuRun = false } = {}
+) {
   const curInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
   if (!curInsp || !curInsp.ok) return { ok: false, skipped: 'inspect_failed' };
   const curClean = stripGeminiWindowTitle(curInsp.window_title);
@@ -779,15 +864,41 @@ async function safePeekChat({ convId = '', title = '' }, { restoreConvId = '', r
     await sleep(550);
   }
 
-  let approved = null;
-  if (approveMode) {
-    const appRes = await runAxAsync(['approve', approveMode], { timeoutMs: 8000 });
-    if (appRes.ok) approved = appRes;
-    await sleep(350);
-  }
+  let targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+  let landedTitle = stripGeminiWindowTitle(targetInsp?.window_title);
+  const titleMismatch = Boolean(
+    title && landedTitle && landedTitle !== title &&
+    stripMcpPrefix(landedTitle, DEFAULT_MCP_PREFIX) !== stripMcpPrefix(title, DEFAULT_MCP_PREFIX)
+  );
 
-  const targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
-  const landedTitle = stripGeminiWindowTitle(targetInsp?.window_title);
+  let approved = null;
+  let untrustedPrompt = null;
+  if (!titleMismatch && approveMode) {
+    if (approveIfTrusted) {
+      if (targetInsp?.ok && targetInsp.has_permission_prompt) {
+        const check = evaluatePermissionPrompt(targetInsp, prefs || loadPrefs(), { isFeishuRun });
+        if (check.trusted) {
+          const appRes = await runAxAsync(['approve', '--mode', approveMode], { timeoutMs: 8000 });
+          if (appRes.ok) {
+            approved = { ...appRes, toolName: check.toolName, promptText: check.promptText };
+            await sleep(400);
+            targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+            landedTitle = stripGeminiWindowTitle(targetInsp?.window_title);
+          }
+        } else {
+          untrustedPrompt = check;
+        }
+      }
+    } else {
+      const appRes = await runAxAsync(['approve', '--mode', approveMode], { timeoutMs: 8000 });
+      if (appRes.ok) {
+        approved = appRes;
+        await sleep(400);
+        targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+        landedTitle = stripGeminiWindowTitle(targetInsp?.window_title);
+      }
+    }
+  }
 
   // Restore user's previous window cleanly
   if (!alreadyHere) {
@@ -799,10 +910,10 @@ async function safePeekChat({ convId = '', title = '' }, { restoreConvId = '', r
   }
 
   // Guard against stale view mismatch (never attribute previous chat's text to target!)
-  if (title && landedTitle && landedTitle !== title && stripMcpPrefix(landedTitle, DEFAULT_MCP_PREFIX) !== stripMcpPrefix(title, DEFAULT_MCP_PREFIX)) {
+  if (titleMismatch) {
     return { ok: false, skipped: `window_mismatch:${landedTitle}` };
   }
-  return { ok: Boolean(targetInsp?.ok), inspect: targetInsp, approved, landedTitle };
+  return { ok: Boolean(targetInsp?.ok), inspect: targetInsp, approved, untrustedPrompt, landedTitle };
 }
 
 function emitProgressForRun(run, prefs, customText = null) {
@@ -1038,17 +1149,20 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
   if (insp.model_desc) run.modelLabel = cleanModelDesc(insp.model_desc);
 
   if (insp.has_permission_prompt) {
-    if (prefs.yolo) {
-      const appRes = await runAxAsync(['approve', 'once'], { timeoutMs: 8000 });
+    const check = evaluatePermissionPrompt(insp, prefs, { isFeishuRun: true });
+    if (prefs.yolo && check.trusted) {
+      const appRes = await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
       if (appRes.ok) {
         run.approvedCount = (run.approvedCount || 0) + 1;
-        emitProgressForRun(run, prefs, `已自动确认工具调用（第 ${run.approvedCount} 次）…`);
+        const label = check.toolName ? `${check.toolName} · ${appRes.pressed || '始终允许'}` : (appRes.pressed || '始终允许');
+        emitProgressForRun(run, prefs, `已自动确认工具调用（${label}，第 ${run.approvedCount} 次）…`);
+        return false;
       }
-      return false;
     }
     if (!run.notifiedAttention) {
       run.notifiedAttention = true;
-      emitProgressForRun(run, prefs, '⚠️ Gemini.app 正在等待工具授权确认，回复「允许」/「始终允许」/「拒绝」即可处理。');
+      const detail = check.promptText ? `（${check.promptText}）` : '';
+      emitProgressForRun(run, prefs, `⚠️ Gemini.app 正在等待工具授权确认${detail}，回复「允许」/「始终允许」/「拒绝」即可处理。`);
     }
     return false;
   }
@@ -1277,7 +1391,7 @@ async function monitorTick() {
   const prefs = loadPrefs();
   if ((prefs.backend || 'auto').toLowerCase() === 'ego') return;
   const hasAppRuns = [...inFlightRuns.values()].some(r => r.backend === 'app');
-  if (!hasAppRuns && prefs.nativeSyncMode === 'off') return;
+  if (!hasAppRuns && prefs.nativeSyncMode === 'off' && !prefs.yolo) return;
 
   monitorRunning = true;
   try {
@@ -1320,26 +1434,47 @@ async function monitorTick() {
           activeRun.sawGenerating = true;
           emitProgressForRun(activeRun, prefs);
         }
+      } else if (st.has_permission_prompt) {
+        const keyForPerm = activeKey || '__active__';
+        const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+        const check = evaluatePermissionPrompt(insp, prefs, { isFeishuRun: false });
+        const apState = autoApproveState.get(keyForPerm) || { lastAt: 0, count: 0 };
+        const recentlyReset = now - apState.lastAt > 30_000;
+        const countNow = recentlyReset ? 0 : apState.count;
+        let autoHandled = false;
+
+        if (prefs.yolo && check.trusted && countNow < 4 && now - apState.lastAt >= 2500) {
+          const appRes = await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
+          autoApproveState.set(keyForPerm, { lastAt: now, count: countNow + 1 });
+          if (appRes.ok) {
+            autoHandled = true;
+            attentionAlerted.delete(keyForPerm);
+            if (activeKey) markBgRunning(activeConvId, activeTitle, now);
+          }
+        }
+
+        if (!autoHandled && prefs.nativeSyncMode !== 'off' && activeKey && (!attentionAlerted.has(activeKey) || now - attentionAlerted.get(activeKey) > 120_000)) {
+          attentionAlerted.set(activeKey, now);
+          const detail = check.promptText ? `（${check.promptText}）` : '';
+          enqueueNativeEvent({
+            id: `gdev-attn-${now}-${randomBytes(3).toString('hex')}`,
+            type: 'attention',
+            threadId: findBoundThread({ convId: activeConvId, title: activeTitle }, prefs.mcpPrefix),
+            convId: activeConvId,
+            geminiTitle: activeTitle,
+            modelLabel: cleanModelDesc(st.model_desc),
+            userPrompt: '',
+            answer: `⚠️ Gemini.app 正在等待工具授权确认${detail}。直接在本话题回复「允许」「始终允许」或「拒绝」即可远程确认。`,
+            createdAt: now,
+          });
+        }
       } else if (prefs.nativeSyncMode !== 'off' && activeKey) {
+        autoApproveState.delete(activeKey);
         const prev = getSeenRecord(activeConvId, activeTitle);
         const assistCount = Number(st.assistant_count || 0);
         const totalRows = Number(st.total_chat_rows || 0);
         if (st.is_generating) {
           markBgRunning(activeConvId, activeTitle, now);
-          if (st.has_permission_prompt && (!attentionAlerted.has(activeKey) || now - attentionAlerted.get(activeKey) > 120_000)) {
-            attentionAlerted.set(activeKey, now);
-            enqueueNativeEvent({
-              id: `gdev-attn-${now}-${randomBytes(3).toString('hex')}`,
-              type: 'attention',
-              threadId: findBoundThread({ convId: activeConvId, title: activeTitle }, prefs.mcpPrefix),
-              convId: activeConvId,
-              geminiTitle: activeTitle,
-              modelLabel: cleanModelDesc(st.model_desc),
-              userPrompt: '',
-              answer: '⚠️ Gemini.app 正在等待工具授权确认。直接在本话题回复「允许」「始终允许」或「拒绝」即可远程确认。',
-              createdAt: now,
-            });
-          }
         } else {
           const advanced = Boolean(
             bgRunningByKey.has(activeKey) ||
@@ -1382,14 +1517,18 @@ async function monitorTick() {
           continue;
         }
 
-        if (prefs.nativeSyncMode === 'off') continue;
+        if (prefs.nativeSyncMode === 'off' && !prefs.yolo) continue;
 
         if (item.status === 'running') {
-          markBgRunning(cid, title);
+          if (prefs.nativeSyncMode !== 'off') markBgRunning(cid, title);
           continue;
         }
         if (item.status === 'needs_attention') {
-          if (!attentionAlerted.has(key) || now - attentionAlerted.get(key) > 120_000) {
+          const apState = autoApproveState.get(key) || { lastAt: 0, count: 0 };
+          const countNow = now - apState.lastAt > 30_000 ? 0 : apState.count;
+          if (prefs.yolo && countNow < 4 && now - apState.lastAt >= 3000) {
+            peekCandidates.push({ kind: 'native-attn', convId: cid, title, key });
+          } else if (prefs.nativeSyncMode !== 'off' && (!attentionAlerted.has(key) || now - attentionAlerted.get(key) > 120_000)) {
             attentionAlerted.set(key, now);
             enqueueNativeEvent({
               id: `gdev-attn-${now}-${randomBytes(3).toString('hex')}`,
@@ -1405,6 +1544,7 @@ async function monitorTick() {
           }
           continue;
         }
+        if (prefs.nativeSyncMode === 'off') continue;
 
         const prevIdx = prevOrder.indexOf(key);
         const isBrandNewTop = cid
@@ -1423,19 +1563,47 @@ async function monitorTick() {
       if (peekCandidates.length > 0) {
         for (const cand of peekCandidates.slice(0, 2)) {
           if (cand.kind === 'feishu-attn') {
-            const approveMode = prefs.yolo ? 'once' : null;
+            const approveMode = prefs.yolo ? 'always' : null;
             const res = await safePeekChat(
               { convId: cand.convId, title: cand.title },
               { restoreConvId: activeConvId, restoreTitle: activeTitle },
-              { approveMode }
+              { approveMode, approveIfTrusted: true, prefs, isFeishuRun: true }
             );
             if (res.ok && res.inspect) {
               if (res.approved) {
                 cand.run.approvedCount = (cand.run.approvedCount || 0) + 1;
-                emitProgressForRun(cand.run, prefs, `后台任务已自动确认工具调用（第 ${cand.run.approvedCount} 次）…`);
+                const label = res.approved.toolName ? `${res.approved.toolName} · ${res.approved.pressed || '始终允许'}` : (res.approved.pressed || '始终允许');
+                emitProgressForRun(cand.run, prefs, `后台任务已自动确认工具调用（${label}，第 ${cand.run.approvedCount} 次）…`);
               } else {
                 await finishOrAdvanceRunWithInspect(cand.run, res.inspect, prefs, { sidebarItems, restoreConvId: activeConvId, restoreTitle: activeTitle });
               }
+            }
+          } else if (cand.kind === 'native-attn') {
+            const apState = autoApproveState.get(cand.key) || { lastAt: 0, count: 0 };
+            const countNow = now - apState.lastAt > 30_000 ? 0 : apState.count;
+            const res = await safePeekChat(
+              { convId: cand.convId, title: cand.title },
+              { restoreConvId: activeConvId, restoreTitle: activeTitle },
+              { approveMode: 'always', approveIfTrusted: true, prefs, isFeishuRun: false }
+            );
+            autoApproveState.set(cand.key, { lastAt: now, count: countNow + 1 });
+            if (res.approved) {
+              attentionAlerted.delete(cand.key);
+              markBgRunning(cand.convId, cand.title, now);
+            } else if (prefs.nativeSyncMode !== 'off' && (!attentionAlerted.has(cand.key) || now - attentionAlerted.get(cand.key) > 120_000)) {
+              attentionAlerted.set(cand.key, now);
+              const detail = res.untrustedPrompt?.promptText ? `（${res.untrustedPrompt.promptText}）` : '';
+              enqueueNativeEvent({
+                id: `gdev-attn-${now}-${randomBytes(3).toString('hex')}`,
+                type: 'attention',
+                threadId: findBoundThread({ convId: cand.convId, title: cand.title }, prefs.mcpPrefix),
+                convId: cand.convId,
+                geminiTitle: cand.title,
+                modelLabel: '',
+                userPrompt: '',
+                answer: `⚠️ 后台任务正在等待工具授权确认${detail}。直接在本话题回复「允许」「始终允许」或「拒绝」即可远程确认。`,
+                createdAt: now,
+              });
             }
           } else if (cand.kind === 'feishu-check') {
             const res = await safePeekChat(
@@ -1561,7 +1729,7 @@ async function executeTurn(run, promptText) {
       if (bound && (bound.convId || (bound.geminiTitle && bound.geminiTitle !== activeTitle))) {
         return await safePeekChat({ convId: bound.convId, title: bound.geminiTitle }, { restoreTitle: activeTitle }, { approveMode: mode });
       }
-      const appRes = await runAxAsync(['approve', mode], { timeoutMs: 8000 });
+      const appRes = await runAxAsync(['approve', '--mode', mode], { timeoutMs: 8000 });
       return { ok: appRes.ok, approved: appRes };
     });
     if (res?.approved?.ok) {
