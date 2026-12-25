@@ -192,3 +192,14 @@ test('Card 2.0 preserves full file:// paths, headings, numbered lists, and inlin
   assert.ok(serialized.includes('/Users/dev/Downloads/demo.mp4'));
   assert.ok(!serialized.includes('file:///'));
 });
+
+test('Card 2.0 attaches @owner mention on terminal/attention cards only and ignores unsafe IDs', () => {
+  const doneCard = buildTaskCard({ label: '任务', sessionId: 's1', status: 'completed', body: 'ok', mentionOpenId: 'ou_abc123' }).card;
+  assert.ok(doneCard.body.elements[0].content.includes('<at id="ou_abc123"></at>'));
+
+  const runCard = buildTaskCard({ label: '任务', sessionId: 's1', status: 'running', body: 'working', mentionOpenId: 'ou_abc123' }).card;
+  assert.ok(!JSON.stringify(runCard).includes('<at id='));
+
+  const badCard = buildTaskCard({ label: '任务', sessionId: 's1', status: 'completed', body: 'ok', mentionOpenId: 'ou_bad"><script>' }).card;
+  assert.ok(!JSON.stringify(badCard).includes('<at id='));
+});

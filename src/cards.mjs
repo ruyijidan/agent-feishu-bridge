@@ -55,6 +55,8 @@ export function truncateUtf8Bytes(text, maxBytes = MAX_CARD_BODY_BYTES, suffix =
   return { text: out.trimEnd() + suffix, truncated: true };
 }
 
+const SAFE_MENTION_ID = /^(?:ou_[A-Za-z0-9_-]+|all)$/;
+
 export function buildTaskCard({
   label,
   sessionId = 'default',
@@ -64,6 +66,7 @@ export function buildTaskCard({
   tools = 0,
   promptPreview = '',
   note = '',
+  mentionOpenId = '',
   maxBodyBytes = MAX_CARD_BODY_BYTES,
 }) {
   const meta = STATUS_META[status] || STATUS_META.running;
@@ -72,6 +75,8 @@ export function buildTaskCard({
   const statsParts = [`**${meta.badge}**`];
   if (elapsedMs > 0) statsParts.push(`耗时 ${formatElapsed(elapsedMs)}`);
   if (tools > 0) statsParts.push(`工具操作 ${tools} 次`);
+  const safeMention = status !== 'running' && SAFE_MENTION_ID.test(String(mentionOpenId || '')) ? String(mentionOpenId) : '';
+  if (safeMention) statsParts.push(`<at id="${safeMention}"></at>`);
 
   const elements = [
     {

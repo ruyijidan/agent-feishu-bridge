@@ -315,6 +315,9 @@ export class Bridge {
       await this.patchCard(target.chat, cardId, compactCard);
     }
 
+    const groupMention = (status === 'completed' || status === 'failed') && this.groupBindings?.[target.chat]
+      ? (this.state.owner?.openId || '')
+      : '';
     const { card: finalCard, truncated } = buildTaskCard({
       label: this.label(run),
       sessionId: run.sessionId || 'default',
@@ -323,6 +326,7 @@ export class Bridge {
       elapsedMs,
       tools: run.tools || 0,
       promptPreview: this.safe(run.promptPreview || ''),
+      mentionOpenId: groupMention,
     });
     await this.sendCard(target.chat, finalCard, deliveryId, run.sessionId, opts);
     if (truncated) {
@@ -446,6 +450,7 @@ export class Bridge {
           body: bodyText,
           promptPreview,
           note: modelNote ? `${modelNote} · 直接在本话题回复即可续聊` : '直接在本话题回复即可续聊',
+          mentionOpenId: this.state.owner?.openId || '',
         });
         await this.sendCard(groupChat, card, `gdev-evt:${ev.id}`, matchedSession.id, opts);
         if (truncated) {
@@ -469,6 +474,7 @@ export class Bridge {
         body: bodyText,
         promptPreview,
         note: modelNote ? `${modelNote} · 来自网页/App，已自动建独立话题，点进本话题回复即可续聊` : '来自网页/App，已自动建独立话题，点进本话题回复即可续聊',
+        mentionOpenId: this.state.owner?.openId || '',
       });
       truncated = built.truncated;
       newRootId = await this.sendCard(groupChat, built.card, `gdev-evt:${ev.id}`, session.id, null);
@@ -1327,7 +1333,7 @@ export class Bridge {
       this.recordTerminalEvent(run, qText);
       const target = this.deliveryTarget(run);
       const opts = target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null;
-      const { card } = buildTaskCard({ label: this.label(run), sessionId: run.sessionId || 'default', status: 'attention', body: this.safe(qText) });
+      const { card } = buildTaskCard({ label: this.label(run), sessionId: run.sessionId || 'default', status: 'attention', body: this.safe(qText), mentionOpenId: this.groupBindings?.[target.chat] ? (this.state.owner?.openId || '') : '' });
       await this.sendCard(target.chat, card, undefined, run.sessionId, opts);
     } else {
       await this.sendRun(run, qText);
