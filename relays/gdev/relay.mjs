@@ -956,7 +956,7 @@ async function safePeekChat(
     if ((curInsp.input_box?.current_value_len || 0) > 0) {
       return { ok: false, skipped: 'user_typing' };
     }
-    const sel = await selectChatAndVerify({ convId, title }, prefs || loadPrefs(), { maxAttempts: 1 });
+    const sel = await selectChatAndVerify({ convId, title }, prefs || loadPrefs(), { maxAttempts: 2 });
     if (!sel.ok) return { ok: false, skipped: sel.error || 'select_failed' };
     await sleep(250);
   }
@@ -1871,8 +1871,10 @@ async function monitorTick() {
         if (item.status === 'needs_attention') {
           const apState = autoApproveState.get(key) || { lastAt: 0, failCount: 0 };
           const failNow = now - apState.lastAt > 30_000 ? 0 : (apState.failCount || 0);
-          if (prefs.yolo && failNow < 3 && now - apState.lastAt >= 2000) {
-            peekCandidates.push({ kind: 'native-attn', convId: cid, title, key });
+          if (prefs.yolo && failNow < 3) {
+            if (now - apState.lastAt >= 2000) {
+              peekCandidates.push({ kind: 'native-attn', convId: cid, title, key });
+            }
           } else if (prefs.nativeSyncMode !== 'off' && (!attentionAlerted.has(key) || now - attentionAlerted.get(key) > 120_000)) {
             attentionAlerted.set(key, now);
             enqueueNativeEvent({
@@ -1935,9 +1937,13 @@ async function monitorTick() {
               autoApproveState.set(cand.key, { lastAt: now, failCount: 0 });
               attentionAlerted.delete(cand.key);
               markBgRunning(cand.convId, cand.title, now);
+            } else if (res.skipped === 'user_typing') {
+              // User is actively typing in another chat; defer peek without counting as failure or alerting
+              autoApproveState.set(cand.key, { lastAt: now, failCount: failNow });
             } else {
-              autoApproveState.set(cand.key, { lastAt: now, failCount: failNow + 1 });
-              if (prefs.nativeSyncMode !== 'off' && (!attentionAlerted.has(cand.key) || now - attentionAlerted.get(cand.key) > 120_000)) {
+              const nextFail = res.untrustedPrompt ? 3 : (failNow + 1);
+              autoApproveState.set(cand.key, { lastAt: now, failCount: nextFail });
+              if ((res.untrustedPrompt || nextFail >= 3) && prefs.nativeSyncMode !== 'off' && (!attentionAlerted.has(cand.key) || now - attentionAlerted.get(cand.key) > 120_000)) {
               attentionAlerted.set(cand.key, now);
               const detail = res.untrustedPrompt?.promptText ? `（${res.untrustedPrompt.promptText}）` : '';
               enqueueNativeEvent({
