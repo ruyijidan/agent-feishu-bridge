@@ -577,8 +577,9 @@ function recordChatBaseline({ convId = '', title = '' }, info, { isMcp = undefin
   const nextAssistCount = Number.isFinite(info.assistant_count) ? info.assistant_count : (prev.assistantCount || 0);
   const nextTotalRows = Number.isFinite(info.total_chat_rows) ? info.total_chat_rows : (prev.totalChatRows || 0);
   const regressed = Boolean(
-    (prev.assistantCount && nextAssistCount < prev.assistantCount) ||
-    (prev.totalChatRows && nextTotalRows < prev.totalChatRows)
+    (prev.totalChatRows && nextTotalRows < prev.totalChatRows) ||
+    (!prev.totalChatRows && prev.assistantCount && nextAssistCount < prev.assistantCount) ||
+    (prev.totalChatRows && nextTotalRows === prev.totalChatRows && prev.assistantCount && nextAssistCount < prev.assistantCount)
   );
   const assistHash = sha256Short(info.last_assistant_text || '');
   const userHash = sha256Short(info.last_user_text || '');
@@ -1589,7 +1590,14 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
 
   const assistCount = Number(insp.assistant_count || 0);
   const totalRows = Number(insp.total_chat_rows || 0);
-  if (prev && ((prev.assistantCount && assistCount < prev.assistantCount) || (prev.totalChatRows && totalRows < prev.totalChatRows))) {
+  const rowsRegressed = Boolean(
+    prev && (
+      (prev.totalChatRows && totalRows < prev.totalChatRows) ||
+      (!prev.totalChatRows && prev.assistantCount && assistCount < prev.assistantCount) ||
+      (prev.totalChatRows && totalRows === prev.totalChatRows && prev.assistantCount && assistCount < prev.assistantCount)
+    )
+  );
+  if (rowsRegressed) {
     // Scrolled-up / NSTableView-virtualized viewport omits bottom rows — never emit a stale mid-chat message!
     bgRunningByKey.delete(key);
     return;
@@ -1745,14 +1753,14 @@ async function monitorTick() {
   monitorRunning = true;
   try {
     await withUiLock(async () => {
-      const st = await runAxAsync(['status'], { timeoutMs: 8000 });
+      const st = await runAxAsync(['status'], { timeoutMs: 15000 });
       if (!st || !st.ok || !st.ax_trusted || !st.app_found) {
         consecutiveAxErrors++;
         return;
       }
       consecutiveAxErrors = 0;
 
-      const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+      const sb = await runAxAsync(['sidebar'], { timeoutMs: 15000 });
       const sidebarItems = sb?.ok && Array.isArray(sb.items) ? sb.items : [];
       const activeTitle = stripGeminiWindowTitle(st.window_title);
       const activeSbItem = sidebarItems.find(i => i.title === activeTitle) || null;
