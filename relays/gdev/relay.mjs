@@ -1542,7 +1542,7 @@ function detectMcpUsageForNative({ convId = '', title = '' }, insp, prefs, turnS
   if (seen?.isMcp) return { isMcp: true, reason: 'previously_mcp' };
   const serverName = String(prefs.server || '').trim();
   const userText = String(insp?.last_user_text || '').trim();
-  if (/^\/goal\s+/i.test(userText)) {
+  if (/^\/goal\s+/i.test(userText) || /^\[Goal 自主推进模式\b/.test(userText)) {
     return { isMcp: true, reason: 'goal_command' };
   }
   if (serverName && (userText.toLowerCase().includes(serverName.toLowerCase()) || String(title || '').toLowerCase().includes(serverName.toLowerCase()))) {
@@ -1631,76 +1631,94 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
 
   const boundThreadId = findBoundThread({ convId, title: finalTitle }, prefs.mcpPrefix);
   const rawUserPrompt = String(insp.last_user_text || '').trim();
-  const isGoalTrigger = /^\/goal\s+/i.test(rawUserPrompt);
+  let goalMeta = null;
+  if (/^\/goal\s+/i.test(rawUserPrompt)) {
+    const parsedGoal = parseGoalCommand(rawUserPrompt.slice('/goal'.length).trim());
+    if (parsedGoal.goalText && parsedGoal.maxRounds > 1) {
+      goalMeta = { currentRound: 1, maxRounds: parsedGoal.maxRounds, goalText: parsedGoal.goalText, resumed: false };
+    }
+  } else {
+    const resumeMatch = rawUserPrompt.match(/^\[Goal 自主推进模式 · 第 (\d+)\/(\d+) 轮[^\]]*\]\s*\n原始目标：([^\n]+)/);
+    if (resumeMatch) {
+      const curR = Number(resumeMatch[1]);
+      const maxR = Number(resumeMatch[2]);
+      const gText = String(resumeMatch[3] || '').trim();
+      if (gText && curR >= 1 && curR < maxR) {
+        goalMeta = { currentRound: curR, maxRounds: maxR, goalText: gText, resumed: true };
+      }
+    }
+  }
   const goalAlreadyDone = /^\s*GOAL_DONE\b/m.test(replyText) || /^\s*GOAL_BLOCKED\b/m.test(replyText);
 
-  if (isGoalTrigger && !goalAlreadyDone && !findRunForChat(convId, finalTitle)) {
-    const { maxRounds, goalText } = parseGoalCommand(rawUserPrompt.slice('/goal'.length).trim());
-    if (goalText && maxRounds > 1) {
-      enqueueNativeEvent({
-        id: `gdev-evt-${now}-${randomBytes(3).toString('hex')}`,
-        type: 'reply',
-        threadId: boundThreadId,
-        convId,
-        geminiTitle: finalTitle,
-        modelLabel: cleanModelDesc(insp.model_desc),
-        userPrompt: compactOneLine(rawUserPrompt, 120),
-        answer: `🔄 **已自动接管 App/网页发起的 Goal 模式**（已完成第 1/${maxRounds} 轮，正在自动续跑第 2/${maxRounds} 轮；在本话题发「停止」或 \`/goal stop\` 可中断）\n\n---\n${replyText}`,
-        replyHash,
-        createdAt: now,
-      });
+  if (goalMeta && !goalAlreadyDone && !findRunForChat(convId, finalTitle)) {
+    const { currentRound, maxRounds, goalText, resumed } = goalMeta;
+    const nextRound = currentRound + 1;
+    const headerNote = resumed
+      ? `🔄 **Goal 模式已自动续接**（已完成第 ${currentRound}/${maxRounds} 轮，正在自动续跑第 ${nextRound}/${maxRounds} 轮；在本话题发「停止」或 \`/goal stop\` 可中断）`
+      : `🔄 **已自动接管 App/网页发起的 Goal 模式**（已完成第 1/${maxRounds} 轮，正在自动续跑第 2/${maxRounds} 轮；在本话题发「停止」或 \`/goal stop\` 可中断）`;
+    enqueueNativeEvent({
+      id: `gdev-evt-${now}-${randomBytes(3).toString('hex')}`,
+      type: 'reply',
+      threadId: boundThreadId,
+      convId,
+      geminiTitle: finalTitle,
+      modelLabel: cleanModelDesc(insp.model_desc),
+      userPrompt: compactOneLine(rawUserPrompt, 120),
+      answer: `${headerNote}\n\n---\n${replyText}`,
+      replyHash,
+      createdAt: now,
+    });
 
-      const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-      let ready = true;
-      if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
-        const sel = await selectChatAndVerify({ convId, title: finalTitle }, prefs, { maxAttempts: 2 });
-        ready = Boolean(sel.ok);
-        if (ready) await sleep(250);
-      }
-      if (ready) {
-        const round2Prompt = buildGoalRoundPrompt(goalText, 2, maxRounds);
-        const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: round2Prompt, timeoutMs: 18000 });
-        if (restoreConvId && restoreConvId !== convId) {
-          await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-        } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
-          await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
-        }
-        if (sendRes?.ok) {
-          const nativeTid = `native-goal:${key}`;
-          const goalRun = {
-            id: randomUUID(),
-            threadId: nativeTid,
-            isNativeGoal: true,
-            prompt: rawUserPrompt,
-            startedAtMs: Date.now(),
-            interrupted: false,
-            child: null,
-            detailTimer: null,
-            backend: 'app',
-            convId: convId || '',
-            geminiTitle: finalTitle || '',
-            modelLabel: cleanModelDesc(insp.model_desc),
-            isMcpRun: true,
-            beforeAssistantCount: assistCount,
-            beforeTotalRows: totalRows,
-            beforeLastHash: replyHash,
-            sawGenerating: Boolean(sendRes.is_generating),
-            idleConfirmTicks: 0,
-            seenToolCount: 0,
-            lastCheckedAt: Date.now(),
-            goal: {
-              text: goalText,
-              round: 2,
-              maxRounds,
-              startedAtMs: turnStartMs,
-              history: [{ round: 1, snippet: compactOneLine(replyText, 120) }],
-            },
-          };
-          inFlightRuns.set(nativeTid, goalRun);
-        }
-      }
-      return;
+    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+    let ready = true;
+    if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
+      const sel = await selectChatAndVerify({ convId, title: finalTitle }, prefs, { maxAttempts: 2 });
+      ready = Boolean(sel.ok);
+      if (ready) await sleep(250);
     }
+    if (ready) {
+      const nextPrompt = buildGoalRoundPrompt(goalText, nextRound, maxRounds);
+      const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 18000 });
+      if (restoreConvId && restoreConvId !== convId) {
+        await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+      } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
+        await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+      }
+      if (sendRes?.ok) {
+        const nativeTid = `native-goal:${key}`;
+        const goalRun = {
+          id: randomUUID(),
+          threadId: nativeTid,
+          isNativeGoal: true,
+          prompt: rawUserPrompt,
+          startedAtMs: Date.now(),
+          interrupted: false,
+          child: null,
+          detailTimer: null,
+          backend: 'app',
+          convId: convId || '',
+          geminiTitle: finalTitle || '',
+          modelLabel: cleanModelDesc(insp.model_desc),
+          isMcpRun: true,
+          beforeAssistantCount: assistCount,
+          beforeTotalRows: totalRows,
+          beforeLastHash: replyHash,
+          sawGenerating: Boolean(sendRes.is_generating),
+          idleConfirmTicks: 0,
+          seenToolCount: 0,
+          lastCheckedAt: Date.now(),
+          goal: {
+            text: goalText,
+            round: nextRound,
+            maxRounds,
+            startedAtMs: turnStartMs,
+            history: [{ round: currentRound, snippet: compactOneLine(replyText, 120) }],
+          },
+        };
+        inFlightRuns.set(nativeTid, goalRun);
+      }
+    }
+    return;
   }
 
   enqueueNativeEvent({
@@ -2347,7 +2365,7 @@ async function executeTurn(run, promptText) {
         const nc = await runAxAsync(['new-chat'], { timeoutMs: 8000 });
         if (!nc.ok) return { ok: false, error: nc.error || 'new_chat_failed' };
         await sleep(300);
-        const sendRes = await runAxAsync(['send', '--prompt-stdin'], { input: detachedPrompt, timeoutMs: 12000 });
+        const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: detachedPrompt, timeoutMs: 18000 });
         if (!sendRes.ok) return { ok: false, error: sendRes.blocked_by || sendRes.error || 'send_failed' };
         return { ok: true, modelDesc: cleanModelDesc(sendRes.model_desc || nc.model_desc) };
       });
