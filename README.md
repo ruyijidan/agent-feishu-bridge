@@ -12,7 +12,7 @@
   - 主执行端支持本机 `stdio`、本机 `unix` socket 或 `ssh` 远程 Codex App Server；
   - 自动发现状态目录下的 `*-thread.route.json` 路由文件，把指定线程无缝转发到独立 Unix Socket 中继服务：
     - [`relays/agy/`](relays/agy/)：Antigravity CLI（AGY）官方 AgentAPI 适配器，支持本机终端与飞书共享同一会话、自动补发原生终端回复及进度；
-    - [`relays/gdev/`](relays/gdev/)：Gemini（`gdev` + 远程 MCP）中继，默认优先通过 Mac 原生 `Gemini.app` 辅助功能助手（`gdev-ax` / `GdevAX.app`，零浏览器、零 CDP 风控、零额外 token）驱动，并支持自动回退 `ego-browser`；飞书内支持 `/gsessions` 实时列会话、`/resume <编号|标题|链接>` 切对话、`/model` 实时切模型与思考等级、`/backend <auto|app|ego>`、`/gnew`、`/gstatus`；
+    - [`relays/gdev/`](relays/gdev/)：Gemini（`gdev` + 远程 MCP）中继，默认优先通过 Mac 原生 `Gemini.app` 辅助功能助手（`gdev-ax` / `GdevAX.app`，零浏览器、零 CDP 风控、零额外 token）驱动，并支持自动回退 `ego-browser`；支持将 Mac 本机 `Gemini.app` / 终端 `gdev` 的新回复通过 `native-replies.json` 自动同步通知到飞书专属群、读取 MCP `audit.log` 原地刷新实时工具进度、默认 `600s` 超时；飞书内支持 `/gsessions`、`/resume`、`/model`、`/timeout`、`/sync`、`/backend`、`/gnew`、`/gstatus`；
     - [`relays/ssh-tunnel/`](relays/ssh-tunnel/)：跨机反向 SSH 中继模板，把另一台 Mac/工作站上的本地会话安全映射至 Linux 主桥接节点。
 - **共享终端双向控制 & 远程 JSONL 任务监听**：
   - `src/terminal.mjs` 通过仅限本机访问的 `control.sock` 让终端与飞书共用单一写入端；
@@ -88,7 +88,7 @@ npm start
 | 状态与中断 | `状态` / `停止` / `/stop <会话ID>` | 查看桥接状态或中断当前轮次 |
 | 远程任务监听 | `/watch <主机或别名> <jsonl路径>` / `监听列表` / `取消监听 <ID>` | 增量监听远程 Codex 任务完成通知 |
 | 群聊空间隔离（话题群 / 专属群） | `开启话题模式`（`/topic`）、`绑定群 <会话ID/名称>`（`/bind`）、`绑定群 新建 <名>`、`解绑群`（`/unbind`）、`群状态`（`/group`） | 话题群按 `root_id` 一话题一任务，专属群 1:1 绑定项目 |
-| Gemini 会话快捷控制（`relays/gdev`） | `/gsessions`、`/resume 1`、`/model carbon high`、`/model neon high`、`/backend app`、`/gnew`、`/server off`、`/yolo`、`/url`、`/gstatus` | 飞书内直接驱动原生 `Gemini.app`（或回退 `ego` 浏览器）切换会话、模型与思考等级 |
+| Gemini 会话快捷控制（`relays/gdev`） | `/gsessions`、`/resume 1`、`/model carbon high`、`/timeout 600`、`/sync on\|off`、`/backend app`、`/gnew`、`/server off`、`/yolo`、`/url`、`/gstatus` | 飞书内驱动原生 `Gemini.app`（或回退 `ego`），支持本机对话自动同步与实时 MCP 工具进度 |
 
 ## 文档索引
 

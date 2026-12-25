@@ -60,6 +60,8 @@
   - `AGY_THREAD_ID`：目标 AGY 对话 UUID（必填）
   - `AGY_ROUTE_NAME`：路由名（默认 `agy`）
   - `BRIDGE_STATE_DIR`：桥接状态目录（默认 `/var/lib/agent-feishu-bridge`）
+  - `GDEV_AUDIT_LOG`：MCP 审计日志路径（默认 `<GDEV_CWD>/data/audit.log`，用于实时刷新工具调用进度）
+  - `GDEV_TIMEOUT_SEC`：单轮最大等待秒数（默认 `600`）
   - `AGY_BIN`：`agy` 可执行文件路径（默认 `~/.local/bin/agy`）
   - `AGY_CWD`：工作目录（默认 `$HOME`）
   - `AGY_TMUX_SOCKET` / `AGY_TMUX_SESSION`：后台 tmux 会话名
@@ -76,6 +78,12 @@
   1. **原生 macOS `Gemini.app` 模式（推荐，零浏览器）**：在 Mac 上运行 `GdevAX.app` LaunchAgent（监听仅本机用户可读写的 `0600` Unix Socket `~/.cache/gdev/ax.sock`），并在 Linux 服务器安装经受限 SSH 转发的 `/usr/local/bin/gdev-ax`（详细步骤见 [`gemini-dev-mcp/docs/GDEV_NATIVE_APP.md`](https://github.com/ruyijidan/gemini-dev-mcp/blob/main/docs/GDEV_NATIVE_APP.md)）。授权后，飞书内发消息直接静默操作原生 `Gemini.app`，无浏览器弹窗、无 CDP 风控，且 `Auto` / `Neon 高` / `Carbon 高` 全档位可用。
   2. **`ego-browser` 回退模式**：未配置 `GdevAX.app` 或显式发送 `/backend ego` 时自动回退至浏览器模式。
 - **默认保留思考模式（`GDEV_MODE=keep`）**：续聊不会覆盖对话当前已选的模型与思考等级；发送 `/model carbon high` / `/model neon high` / `/model auto` 时立即在原生 `Gemini.app` 生效。
+- **本机 `Gemini.app` 对话自动回传（`native-replies.json`）**：
+  - `relays/gdev/relay.mjs` 将已完成轮次与窗口基线持久化到 `${BRIDGE_STATE_DIR}/${GDEV_ROUTE_NAME}-turns.json`（首次启动自动写入锚点 `gdev-anchor-init`），在 `native-replies.json` 中登记对应 `sessionId`、`threadId` 与 `turnId: "gdev-anchor-init"` 后，你在 Mac `Gemini.app` 或终端 `gdev` 里直接发起的新对话与回复都会自动推送通知到绑定的飞书专属群（仅点击侧边栏浏览旧对话时静默学习基线，不重复刷屏）。
+  - 飞书内可随时发送 `/sync off` / `/sync on` 暂停或恢复本机自动同步。
+- **实时 MCP 工具进度与 600s 默认超时**：
+  - 等待深度思考模型（如 `Carbon 高`）多轮调用工具时，中继读取 `GDEV_AUDIT_LOG`（默认 `<GDEV_CWD>/data/audit.log`）将工具调用次数与最新工具名原地刷新到蓝色进度卡片。
+  - 单轮超时默认 `600s`（可通过 `GDEV_TIMEOUT_SEC` 或飞书内 `/timeout <秒>` 动态调整）。
 - **关键环境变量**：
   - `GDEV_THREAD_ID`：自定义 UUID（必填，与 `gdev-thread.route.json` 一致）
   - `GDEV_ROUTE_NAME`：路由名（默认 `gdev`）
