@@ -120,6 +120,50 @@ function compactOneLine(text, maxLen = 110) {
   return s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
 }
 
+function formatDurationShort(ms) {
+  const sec = Math.max(1, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m}m${s}s` : `${m}m`;
+}
+
+function parseGoalCommand(rawArg) {
+  let rest = String(rawArg || '').trim();
+  let maxRounds = 10;
+  const maxMatch = rest.match(/^(?:--max|-m|--rounds)\s+(\d+)\s+([\s\S]+)$/);
+  if (maxMatch) {
+    maxRounds = Math.max(1, Math.min(30, Number(maxMatch[1]) || 10));
+    rest = maxMatch[2].trim();
+  }
+  return { maxRounds, goalText: rest };
+}
+
+function buildGoalRoundPrompt(goalText, round, maxRounds) {
+  if (round === 1) {
+    return [
+      `[Goal 自主推进模式 · 第 1/${maxRounds} 轮]`,
+      `目标：${goalText}`,
+      '',
+      '请严格遵循以下执行规则：',
+      '1. 直接调用工具自主推进、修改、测试与验证，不要只给计划就停下；',
+      '2. 每完成阶段性工作必须亲自运行命令验证实际效果；',
+      '3. 当且仅当目标已全部达成且验收通过时，在回复末尾单独一行输出：GOAL_DONE',
+      '4. 若遇到缺少权限、外部故障或必须由人决策的阻塞，在回复末尾单独一行输出：GOAL_BLOCKED: <阻塞原因>',
+      '5. 若本轮仅完成部分进度，正常总结进展与下一步即可，系统会自动发起下一轮继续推进。',
+    ].join('\n');
+  }
+  return [
+    `[Goal 自主推进模式 · 第 ${round}/${maxRounds} 轮自动续跑]`,
+    `原始目标：${goalText}`,
+    '',
+    '请接着上一轮的进展继续推进未完成部分，并亲自运行命令验证结果。',
+    '- 若目标已全部达成且验收通过，请在回复末尾单独一行输出：GOAL_DONE',
+    '- 若遇无法自行解决的阻塞，请在回复末尾单独一行输出：GOAL_BLOCKED: <阻塞原因>',
+    '- 否则继续执行并汇报本轮进展。',
+  ].join('\n');
+}
+
 function runAxAsync(args, { stdinText = null, timeoutMs = 12000 } = {}) {
   return new Promise(resolve => {
     let stdout = '';
@@ -575,6 +619,8 @@ async function formatStatus(prefs, threadId) {
     `- 单轮超时上限：${prefs.timeoutSec || DEFAULT_TIMEOUT_SEC}s`,
     '',
     '可用命令：',
+    '- /goal [--max N] <目标>：开启多轮自主推进模式（默认最多 10 轮，0 额外 token，发 `停止` 可随时中断）',
+    '- /goal status：查看当前运行中的 Goal 进度',
     '- /gsessions [mcp]：列出原生 Gemini.app 会话（加 mcp 仅看 MCP 任务）',
     '- /resume <编号|标题>：将本话题绑定到指定的已有对话',
     '- /gnew：在本话题解绑并新开一条 Gemini 对话',
@@ -1054,6 +1100,76 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
   }
 
   recordChatBaseline({ convId: run.convId, title: finalTitle }, insp, { isMcp: mcpTriggered });
+
+  // Goal mode multi-round continuation (pure local state machine, zero extra tokens!)
+  if (run.goal && !run.interrupted) {
+    const g = run.goal;
+    const isDone = /^\s*GOAL_DONE\b/m.test(replyText);
+    const blockedMatch = replyText.match(/^\s*GOAL_BLOCKED(?::\s*(.*))?$/m);
+    const elapsedTotal = formatDurationShort(Date.now() - g.startedAtMs);
+
+    if (isDone) {
+      completeFeishuRun(run, 'completed', `✅ **Goal 已达成**（共 ${g.round}/${g.maxRounds} 轮 · 总耗时 ${elapsedTotal}）\n\n${replyText}`);
+      return true;
+    }
+    if (blockedMatch) {
+      const reason = (blockedMatch[1] || '').trim();
+      completeFeishuRun(run, 'completed', `⚠️ **Goal 已暂停（第 ${g.round}/${g.maxRounds} 轮遇到阻塞${reason ? `：${reason}` : ''}）**\n\n${replyText}`);
+      return true;
+    }
+    if (g.round >= g.maxRounds) {
+      completeFeishuRun(run, 'completed', `⏸ **Goal 已达上限轮数（${g.maxRounds}/${g.maxRounds} 轮 · 总耗时 ${elapsedTotal}）**，以下为最新一轮进展：\n\n${replyText}`);
+      return true;
+    }
+
+    // Record intermediate round hash so native watcher never double-posts it
+    recordDeliveredHash(replyText);
+    saveStore();
+
+    const prevRound = g.round;
+    g.round += 1;
+    g.history.push({ round: prevRound, snippet: compactOneLine(replyText, 120) });
+
+    emitProgressForRun(
+      run,
+      prefs,
+      `🔄 **Goal 自动续跑**：已完成第 ${prevRound}/${g.maxRounds} 轮，正在发起第 ${g.round}/${g.maxRounds} 轮…\n> 第 ${prevRound} 轮摘要：${compactOneLine(replyText, 140)}`
+    );
+
+    // Already inside monitorTick()'s uiLock — ensure target chat is selected, send next round directly (no deadlock!)
+    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+    if (finalTitle && curWin !== finalTitle) {
+      const selArgs = run.convId ? ['select', '--conv-id', run.convId] : ['select', '--match', finalTitle];
+      await runAxAsync(selArgs, { timeoutMs: 8000 });
+      await sleep(450);
+    }
+
+    const nextPrompt = buildGoalRoundPrompt(g.text, g.round, g.maxRounds);
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 12000 });
+
+    if (restoreConvId && restoreConvId !== run.convId) {
+      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+    } else if (!restoreConvId && restoreTitle && restoreTitle !== finalTitle) {
+      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+    }
+
+    if (!sendRes?.ok) {
+      completeFeishuRun(run, 'completed', `⚠️ Goal 第 ${g.round}/${g.maxRounds} 轮续发失败（${sendRes?.error || 'send_failed'}），保留第 ${prevRound} 轮结果：\n\n${replyText}`);
+      return true;
+    }
+
+    // Reset per-round tracking & give the new round a fresh timeoutSec window
+    run.startedAtMs = Date.now();
+    run.beforeAssistantCount = assistCount;
+    run.beforeTotalRows = totalRows;
+    run.beforeLastHash = replyHash;
+    run.sawGenerating = false;
+    run.idleConfirmTicks = 0;
+    run.seenToolCount = 0;
+    run.lastCheckedAt = Date.now();
+    return false;
+  }
+
   completeFeishuRun(run, 'completed', replyText);
   return true;
 }
@@ -1455,6 +1571,33 @@ async function executeTurn(run, promptText) {
     return completeFeishuRun(run, 'completed', `未找到可点击的授权按钮（${res?.approved?.error || res?.skipped || 'none'}）。`, null, { isSlashCommand: true });
   }
 
+  if (trimmed === '/goal' || trimmed.startsWith('/goal ')) {
+    const arg = trimmed.slice('/goal'.length).trim();
+    if (!arg || arg === 'status') {
+      const activeGoals = [...inFlightRuns.values()].filter(r => r.goal);
+      if (!activeGoals.length) {
+        return completeFeishuRun(
+          run,
+          'completed',
+          '当前没有运行中的 Goal 任务。\n\n用法：\n- `/goal <目标与验收标准>`（默认最多 10 轮自动推进）\n- `/goal --max 15 <目标>`（自定义轮数上限，1–30）\n- 运行中发 `停止` 可随时中断本话题 Goal',
+          null,
+          { isSlashCommand: true }
+        );
+      }
+      const lines = ['当前运行中的 Goal 任务：'];
+      for (const r of activeGoals) {
+        lines.push(`- ${r.geminiTitle || '新对话'}：第 ${r.goal.round}/${r.goal.maxRounds} 轮（已运行 ${formatDurationShort(Date.now() - r.goal.startedAtMs)}）· ${compactOneLine(r.goal.text, 60)}`);
+      }
+      return completeFeishuRun(run, 'completed', lines.join('\n'), null, { isSlashCommand: true });
+    }
+    const { maxRounds, goalText } = parseGoalCommand(arg);
+    if (!goalText) {
+      return completeFeishuRun(run, 'completed', '请提供 Goal 目标描述，例如：`/goal 修复测试失败并验证全部单测通过`', null, { isSlashCommand: true });
+    }
+    run.goal = { text: goalText, round: 1, maxRounds, startedAtMs: Date.now(), history: [] };
+    promptText = buildGoalRoundPrompt(goalText, 1, maxRounds);
+  }
+
   if (trimmed === '/gstatus' || trimmed === '/ghelp') {
     return completeFeishuRun(run, 'completed', await formatStatus(prefs, threadId), null, { isSlashCommand: true });
   }
@@ -1659,8 +1802,8 @@ async function executeTurn(run, promptText) {
   }
 
   let forceNew = false;
-  let actualPrompt = trimmed;
-  if (actualPrompt.startsWith('/gnew ')) {
+  let actualPrompt = run.goal ? promptText : trimmed;
+  if (!run.goal && actualPrompt.startsWith('/gnew ')) {
     forceNew = true;
     actualPrompt = actualPrompt.slice(6).trim();
   }
@@ -1671,7 +1814,8 @@ async function executeTurn(run, promptText) {
     if (sub.ok) {
       const titleInfo = sub.resolvedTitle && !isTemporaryPromptTitle(sub.resolvedTitle, actualPrompt) ? `「${sub.resolvedTitle}」` : '新对话';
       const modelInfo = sub.modelLabel ? `（${sub.modelLabel}）` : '';
-      emitProgressForRun(run, prefs, `已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`);
+      const goalPrefix = run.goal ? `🎯 Goal 模式（第 1/${run.goal.maxRounds} 轮）` : '';
+      emitProgressForRun(run, prefs, `${goalPrefix ? goalPrefix + ' · ' : ''}已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`);
       if (monitorTimer) {
         clearTimeout(monitorTimer);
         scheduleNextMonitor();
