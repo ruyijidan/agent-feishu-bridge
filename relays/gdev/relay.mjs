@@ -553,6 +553,13 @@ function bindTopic(threadId, { convId = '', geminiTitle = '' } = {}) {
   const prev = store.bindings[threadId] || {};
   const nextConvId = convId || prev.convId || '';
   const nextTitle = geminiTitle || prev.geminiTitle || '';
+  if (nextConvId) {
+    for (const [otherTid, otherBind] of Object.entries(store.bindings)) {
+      if (otherTid !== threadId && otherBind?.convId === nextConvId) {
+        delete store.bindings[otherTid];
+      }
+    }
+  }
   store.bindings[threadId] = {
     convId: nextConvId,
     geminiTitle: nextTitle,
@@ -670,6 +677,9 @@ function formatSidebarList(sb, prefs, { currentThreadId = null, mcpOnly = false 
     else if (findBoundThread({ convId: it.conv_id, title: it.title }, prefs.mcpPrefix)) tags.push('已有话题');
     if (!hasMcpPrefix(it.title, prefs.mcpPrefix) && isSidebarItemMcp(it, prefs)) tags.push('MCP');
     if (activeClean && it.title === activeClean) tags.push('桌面当前');
+    const liveRun = findRunForChat(it.conv_id, it.title);
+    if (liveRun?.goal) tags.push(`🎯 Goal ${liveRun.goal.round}/${liveRun.goal.maxRounds}`);
+    else if (liveRun) tags.push('飞书执行中');
     if (it.status && it.status !== 'idle') {
       const statusMap = { running: '进行中', needs_attention: '待授权', completed: '已完成' };
       tags.push(statusMap[it.status] || it.status);
@@ -677,7 +687,7 @@ function formatSidebarList(sb, prefs, { currentThreadId = null, mcpOnly = false 
     const suffix = tags.length ? ` [${tags.join(' · ')}]` : '';
     lines.push(`${it.index}. ${it.title}${suffix}`);
   }
-  lines.push('', '在新话题发 `/resume <编号或标题>` 可绑定为独立话题；发 `/gsessions mcp` 仅看 MCP 任务');
+  lines.push('', '提示：发 `/gnew <任务>` 可自动建干净标题的新话题；在新话题发 `/resume <编号或标题>` 可接管已有对话；发 `/glist mcp` 仅看 MCP 任务');
   return lines.join('\n');
 }
 
@@ -720,9 +730,10 @@ async function formatStatus(prefs, threadId) {
     '可用命令：',
     '- /goal [--max N] <目标>：开启多轮自主推进模式（默认最多 10 轮，0 额外 token，发 `停止` 可随时中断）',
     '- /goal status：查看当前运行中的 Goal 进度',
-    '- /gsessions [mcp]：列出原生 Gemini.app 会话（加 mcp 仅看 MCP 任务）',
+    '- /glist [mcp]（同 /gsessions）：列出原生 Gemini.app 会话与话题绑定状态',
+    '- /gnew <任务>：在 Gemini.app 新开独立对话，完成后自动以纯标题建新话题（不覆盖当前话题）',
     '- /resume <编号|标题>：将本话题绑定到指定的已有对话',
-    '- /gnew：在本话题解绑并新开一条 Gemini 对话',
+    '- /gnew：重置当前话题绑定',
     '- /model <auto|helium|neon|carbon> [low|medium|high]：切换模型与思考等级',
     '- /prefix <前缀|off>：设置或关闭 MCP 对话标题前缀（默认 `🔧`）',
     '- /sync <mcp|all|off>：切换同步过滤（默认 `mcp`，仅同步 MCP/飞书任务）',
@@ -1534,11 +1545,11 @@ function detectMcpUsageForNative({ convId = '', title = '' }, insp, prefs, turnS
   if (/^\/goal\s+/i.test(userText)) {
     return { isMcp: true, reason: 'goal_command' };
   }
-  if (serverName && userText.toLowerCase().includes(serverName.toLowerCase())) {
+  if (serverName && (userText.toLowerCase().includes(serverName.toLowerCase()) || String(title || '').toLowerCase().includes(serverName.toLowerCase()))) {
     return { isMcp: true, reason: 'prompt_mention' };
   }
   const windowStart = Math.max(Date.now() - 10 * 60_000, (turnStartMs || (Date.now() - 120_000)) - 15_000);
-  const recentAudit = readRecentMcpEvents(windowStart, { includeList: true });
+  const recentAudit = readRecentMcpEvents(windowStart, { includeList: false });
   if (recentAudit.length > 0) return { isMcp: true, reason: 'audit_log' };
   return { isMcp: false, reason: 'casual_chat' };
 }
@@ -1729,6 +1740,8 @@ async function monitorTick() {
       const activeSbItem = sidebarItems.find(i => i.title === activeTitle) || null;
       const activeConvId = activeSbItem?.conv_id || '';
       const activeKey = chatKey(activeConvId, activeTitle);
+      const knownConvSet = new Set(store.knownConvIds);
+      const knownTitleSet = new Set(store.knownSidebarTitles);
       const now = Date.now();
 
       // 0. Resolve any pending convId Feishu run
@@ -1805,25 +1818,27 @@ async function monitorTick() {
         if (st.is_generating) {
           markBgRunning(activeConvId, activeTitle, now);
         } else {
+          const isBrandNewActive = activeConvId
+            ? (!knownConvSet.has(activeConvId) && knownConvSet.size > 0)
+            : (!knownTitleSet.has(activeTitle) && knownTitleSet.size > 0);
           const advanced = Boolean(
             bgRunningByKey.has(activeKey) ||
             (prev && (assistCount > (prev.assistantCount || 0) || totalRows > (prev.totalChatRows || 0))) ||
-            (!prev && store.lastActiveKey === '' && assistCount >= 1)
+            (!prev && assistCount >= 1 && (isBrandNewActive || store.lastActiveKey === ''))
           );
           if (advanced) {
             const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
             if (insp?.ok) await checkNativeCompletionForChat({ convId: activeConvId, title: activeTitle }, insp, prefs);
           } else if (!prev) {
             const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
-            if (insp?.ok && !insp.is_generating) recordChatBaseline({ convId: activeConvId, title: activeTitle }, insp);
+            const knownMcp = hasMcpPrefix(activeTitle, prefs.mcpPrefix) || Boolean(findBoundThread({ convId: activeConvId, title: activeTitle }, prefs.mcpPrefix));
+            if (insp?.ok && !insp.is_generating) recordChatBaseline({ convId: activeConvId, title: activeTitle }, insp, { isMcp: knownMcp });
           }
         }
         }
       }
 
       // 2. All other sidebar items (background Feishu runs + background Web/App tasks)
-      const knownConvSet = new Set(store.knownConvIds);
-      const knownTitleSet = new Set(store.knownSidebarTitles);
       const prevOrder = store.prevSidebarOrder || [];
       const peekCandidates = [];
 
@@ -2013,6 +2028,7 @@ function scheduleNextMonitor() {
 }
 
 async function seedInitialSidebarBaseline() {
+  if (store.knownConvIds.length > 0 || Object.keys(store.seenByKey).length > 0) return;
   await withUiLock(async () => {
     const st = await runAxAsync(['status'], { timeoutMs: 8000 });
     const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
@@ -2112,7 +2128,7 @@ async function executeTurn(run, promptText) {
   if (trimmed === '/gstatus' || trimmed === '/ghelp') {
     return completeFeishuRun(run, 'completed', await formatStatus(prefs, threadId), null, { isSlashCommand: true });
   }
-  if (trimmed === '/gsessions' || trimmed === '/gls' || /^\/g(?:sessions|ls)\s+mcp$/i.test(trimmed)) {
+  if (trimmed === '/gsessions' || trimmed === '/gls' || trimmed === '/glist' || /^\/g(?:sessions|ls|list)\s+mcp$/i.test(trimmed)) {
     const mcpOnly = /\bmcp$/i.test(trimmed);
     const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
     if (backend === 'app' && axStatus?.ok) {
@@ -2317,6 +2333,25 @@ async function executeTurn(run, promptText) {
   if (!run.goal && actualPrompt.startsWith('/gnew ')) {
     forceNew = true;
     actualPrompt = actualPrompt.slice(6).trim();
+    if (isTopicThread(threadId) && store.bindings[threadId] && actualPrompt && (prefs.backend || 'auto').toLowerCase() !== 'ego') {
+      const detachedPrompt = /^\/goal(?:\s|$)/i.test(actualPrompt)
+        ? actualPrompt
+        : preparePromptForApp(actualPrompt, prefs, true);
+      const launchRes = await withUiLock(async () => {
+        const nc = await runAxAsync(['new-chat'], { timeoutMs: 8000 });
+        if (!nc.ok) return { ok: false, error: nc.error || 'new_chat_failed' };
+        await sleep(300);
+        const sendRes = await runAxAsync(['send', '--prompt-stdin'], { input: detachedPrompt, timeoutMs: 12000 });
+        if (!sendRes.ok) return { ok: false, error: sendRes.blocked_by || sendRes.error || 'send_failed' };
+        return { ok: true, modelDesc: cleanModelDesc(sendRes.model_desc || nc.model_desc) };
+      });
+      if (!launchRes.ok) {
+        return completeFeishuRun(run, 'failed', '', `新建独立对话失败：${launchRes.error}`, { isSlashCommand: true });
+      }
+      scheduleMonitor(BUSY_MONITOR_MS);
+      const modelNote = launchRes.modelDesc ? `（${launchRes.modelDesc}）` : '';
+      return completeFeishuRun(run, 'completed', `✅ 已在原生 Gemini.app 新开独立对话${modelNote}执行（不影响本话题）。完成后将自动在群里创建一个纯标题新话题并 @ 你。`, null, { isSlashCommand: true });
+    }
   }
 
   if ((prefs.backend || 'auto').toLowerCase() !== 'ego') {

@@ -456,28 +456,67 @@ export class Bridge {
     const promptPreview = this.safe(ev.userPrompt || '');
     binding.topics ||= {};
 
+    const dedupeConvId = (keepRootId, convId) => {
+      if (!convId) return;
+      for (const [otherRoot, otherRef] of Object.entries(binding.topics)) {
+        if (otherRoot !== keepRootId && otherRef?.convId === convId) {
+          delete binding.topics[otherRoot];
+        }
+      }
+    };
+
     let matchedRootId = null;
     let matchedSession = null;
-    for (const [rootId, ref] of Object.entries(binding.topics)) {
-      const s = this.sessions[ref.sourceChat]?.[ref.sessionId];
-      if (!s) continue;
-      if (ev.threadId && s.threadId === ev.threadId) {
-        matchedRootId = rootId;
-        matchedSession = s;
-        break;
+    if (ev.convId) {
+      for (const [rootId, ref] of Object.entries(binding.topics)) {
+        const s = this.sessions[ref.sourceChat]?.[ref.sessionId];
+        if (s && ref.convId === ev.convId) {
+          matchedRootId = rootId;
+          matchedSession = s;
+          break;
+        }
       }
-      if (ev.convId && ref.convId === ev.convId) {
-        matchedRootId = rootId;
-        matchedSession = s;
-        break;
+    }
+    if (!matchedRootId && ev.threadId) {
+      for (const [rootId, ref] of Object.entries(binding.topics)) {
+        const s = this.sessions[ref.sourceChat]?.[ref.sessionId];
+        if (s && s.threadId === ev.threadId && (!ev.convId || !ref.convId || ref.convId === ev.convId)) {
+          matchedRootId = rootId;
+          matchedSession = s;
+          break;
+        }
       }
-      if (!matchedRootId && (ref.geminiTitle === title || s.name === title)) {
-        matchedRootId = rootId;
-        matchedSession = s;
+    }
+    if (!matchedRootId) {
+      for (const [rootId, ref] of Object.entries(binding.topics)) {
+        const s = this.sessions[ref.sourceChat]?.[ref.sessionId];
+        if (!s) continue;
+        if (ev.convId && ref.convId && ref.convId !== ev.convId) continue;
+        if (ref.geminiTitle === title || s.name === title) {
+          matchedRootId = rootId;
+          matchedSession = s;
+          break;
+        }
       }
     }
 
     if (matchedRootId && matchedSession) {
+      const matchedRef = binding.topics[matchedRootId];
+      let metaChanged = false;
+      if (ev.convId && matchedRef.convId !== ev.convId) {
+        matchedRef.convId = ev.convId;
+        dedupeConvId(matchedRootId, ev.convId);
+        metaChanged = true;
+      }
+      if (title && matchedRef.geminiTitle !== title) {
+        matchedRef.geminiTitle = title;
+        metaChanged = true;
+      }
+      if (title && matchedSession.name !== title) {
+        matchedSession.name = title;
+        metaChanged = true;
+      }
+      if (metaChanged) this.save();
       const opts = { replyTo: matchedRootId, replyInThread: true };
       const label = matchedSession.name || title;
       const { cleanLabel } = parseTopicLabel(label);
@@ -509,6 +548,7 @@ export class Bridge {
       if (!rootId) return;
       const newThreadId = `${prefix}${rootId}`;
       session.threadId = newThreadId;
+      if (ev.convId) dedupeConvId(rootId, ev.convId);
       binding.topics[rootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title, ...(ev.convId ? { convId: ev.convId } : {}) };
       this.save();
       await this.codex.call('gdev/bindTopic', { threadId: newThreadId, convId: ev.convId || '', geminiTitle: title }, 8000).catch(() => {});

@@ -357,4 +357,38 @@ test('Gemini Topic Group with sendPost: opens clean post root, persists binding 
   assert.equal(cards.length, 2);
   assert.equal(cards[1].options?.replyTo, posts[0].id);
   assert.equal(cards[1].options?.replyInThread, true);
+
+  // Different convId with identical title must NOT hijack posts[0] — must create its own 1:1 topic
+  gdevEvents.push({
+    id: 'evt-post-3',
+    type: 'reply',
+    threadId: null,
+    convId: 'c_conv_002',
+    geminiTitle: '🔧 访问开发设备',
+    modelLabel: 'Carbon 高',
+    userPrompt: '新对话测试',
+    answer: '这是第二个独立对话的回复。',
+  });
+  await bridge.pollGdevTopicEvents();
+  assert.equal(posts.length, 2);
+  assert.equal(cards.length, 3);
+  assert.equal(cards[2].options?.replyTo, posts[1].id);
+  assert.notEqual(posts[1].id, posts[0].id);
+
+  // Renamed title for c_conv_001 still routes to posts[0] and syncs stored title
+  gdevEvents.push({
+    id: 'evt-post-4',
+    type: 'reply',
+    threadId: null,
+    convId: 'c_conv_001',
+    geminiTitle: '🔧 访问开发设备-续',
+    modelLabel: 'Carbon 高',
+    userPrompt: '继续',
+    answer: '已同步最新标题。',
+  });
+  await bridge.pollGdevTopicEvents();
+  assert.equal(posts.length, 2);
+  assert.equal(cards.length, 4);
+  assert.equal(cards[3].options?.replyTo, posts[0].id);
+  assert.equal(bridge.groupBindings.grp_gemini.topics[posts[0].id].geminiTitle, '🔧 访问开发设备-续');
 });
