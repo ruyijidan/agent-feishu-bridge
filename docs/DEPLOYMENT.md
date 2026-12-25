@@ -68,17 +68,23 @@
 
 ---
 
-## 4. 接入 Gemini 网页版（`relays/gdev`）
+## 4. 接入 Gemini（`relays/gdev`：原生 `Gemini.app` 零浏览器模式 / `ego-browser` 回退）
 
-`relays/gdev/relay.mjs` 将 [`gemini-dev-mcp`](https://github.com/ruyijidan/gemini-dev-mcp) 的 `gdev` CLI 封装为飞书会话中继，让你直接在飞书里使用 `gemini.google.com` 的 Pro/Ultra 网页会员额度与远程 `@Server` MCP 工具，并与服务器终端的 `gdev` 共享同一对话状态（`~/.cache/gdev/state.json`）：
+`relays/gdev/relay.mjs` 将 [`gemini-dev-mcp`](https://github.com/ruyijidan/gemini-dev-mcp) 的 `gdev` CLI 封装为飞书会话中继，让你直接在飞书群里使用 Gemini Pro/Ultra 会员额度与远程 `@Server` MCP 工具（零额外大模型 token 消耗）：
 
-- 关键环境变量：
+- **双后端自动切换（默认 `GDEV_BACKEND=auto`）**：
+  1. **原生 macOS `Gemini.app` 模式（推荐，零浏览器）**：在 Mac 上运行 `GdevAX.app` LaunchAgent（监听仅本机用户可读写的 `0600` Unix Socket `~/.cache/gdev/ax.sock`），并在 Linux 服务器安装经受限 SSH 转发的 `/usr/local/bin/gdev-ax`（详细步骤见 [`gemini-dev-mcp/docs/GDEV_NATIVE_APP.md`](https://github.com/ruyijidan/gemini-dev-mcp/blob/main/docs/GDEV_NATIVE_APP.md)）。授权后，飞书内发消息直接静默操作原生 `Gemini.app`，无浏览器弹窗、无 CDP 风控，且 `Auto` / `Neon 高` / `Carbon 高` 全档位可用。
+  2. **`ego-browser` 回退模式**：未配置 `GdevAX.app` 或显式发送 `/backend ego` 时自动回退至浏览器模式。
+- **默认保留思考模式（`GDEV_MODE=keep`）**：续聊不会覆盖对话当前已选的模型与思考等级；发送 `/model carbon high` / `/model neon high` / `/model auto` 时立即在原生 `Gemini.app` 生效。
+- **关键环境变量**：
   - `GDEV_THREAD_ID`：自定义 UUID（必填，与 `gdev-thread.route.json` 一致）
   - `GDEV_ROUTE_NAME`：路由名（默认 `gdev`）
   - `BRIDGE_STATE_DIR`：桥接状态目录（默认 `/var/lib/agent-feishu-bridge`）
   - `GDEV_SCRIPT`：`gdev.mjs` 路径（默认 `/opt/gemini-dev-mcp/bin/gdev.mjs`）
+  - `GDEV_AX_BIN`：`gdev-ax`（或 SSH 包装脚本）路径（默认 `/usr/local/bin/gdev-ax`）
   - `GDEV_NODE_BIN`：Node 路径（默认当前 `process.execPath`）
-  - `GDEV_SERVER` / `GDEV_ACCOUNT` / `GDEV_YOLO`：默认 MCP 名、账号槽位（`0`/`1`）与自动审批开关
+  - `GDEV_BACKEND` / `GDEV_SERVER` / `GDEV_ACCOUNT` / `GDEV_MODE` / `GDEV_YOLO`：默认后端（`auto`）、MCP 名、账号槽位（`0`/`1`）、模型策略（`keep`）与自动审批开关
+- **飞书群内快捷指令**：`/gsessions`（实时列侧边栏会话）、`/resume <编号|标题|链接>`（切换会话）、`/gnew`（新开对话）、`/model [模型] [思考等级]`、`/backend <auto|app|ego>`、`/server <名|off>`、`/yolo`、`/url`、`/gstatus`。
 - 参考 unit 模板：[`deploy/systemd/agent-feishu-gdev-relay.service.example`](../deploy/systemd/agent-feishu-gdev-relay.service.example)。
 
 ---

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 process.umask(0o077);
 
@@ -21,7 +21,43 @@ const gdevStateFile = path.join(os.homedir(), '.cache', 'gdev', 'state.json');
 const gdevConfigFile = path.join(os.homedir(), '.config', 'gdev', 'config.env');
 const nodeBin = process.env.GDEV_NODE_BIN || process.execPath;
 const gdevScript = process.env.GDEV_SCRIPT || '/opt/gemini-dev-mcp/bin/gdev.mjs';
+const gdevAxBin = process.env.GDEV_AX_BIN || '/usr/local/bin/gdev-ax';
 const cwd = process.env.GDEV_CWD || path.resolve(path.dirname(gdevScript), '..');
+
+function runAxSync(args, timeoutMs = 10000) {
+  const res = spawnSync(gdevAxBin, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+  if (res.error) return { ok: false, error: res.error.message };
+  const raw = (res.stdout || '').trim();
+  if (!raw) return { ok: false, error: (res.stderr || 'empty_output').trim() };
+  try {
+    return JSON.parse(raw.split('\n').pop().trim());
+  } catch {
+    return { ok: false, error: raw.slice(0, 200) };
+  }
+}
+
+function resolveLiveBackend(prefs) {
+  const wanted = (prefs.backend || 'auto').toLowerCase();
+  if (wanted === 'ego') return { backend: 'ego', axStatus: null };
+  const st = runAxSync(['status'], 6000);
+  if (st.ok && st.ax_trusted && st.app_found) return { backend: 'app', axStatus: st };
+  if (wanted === 'app') return { backend: 'app', axStatus: st };
+  return { backend: 'ego', axStatus: st };
+}
+
+function formatSidebarList(sb) {
+  if (!sb || !sb.ok) return `无法读取原生 Gemini.app 会话列表：${sb?.error || 'unknown'}`;
+  const items = sb.items || [];
+  if (!items.length) return `当前 Gemini.app 侧边栏暂无会话（窗口：${sb.active_window_title || '-'}）。`;
+  const lines = [`原生 Gemini.app 实时会话列表（当前：${sb.active_window_title || '-'}）：`];
+  for (const it of items.slice(0, 20)) {
+    const cur = sb.active_window_title && sb.active_window_title.includes(it.title) ? ' [当前]' : '';
+    const st = it.status && it.status !== 'idle' ? ` (${it.status})` : '';
+    lines.push(`${it.index}. ${it.title}${cur}${st}`);
+  }
+  lines.push('', '发送 /resume <编号或标题> 可直接切换对话，例如：/resume 1');
+  return lines.join('\n');
+}
 
 const allowedMethods = new Set([
   'thread/read',
@@ -90,10 +126,11 @@ function parseModelCommand(argText, currentMode, currentThinking) {
 function loadPrefs() {
   const envCfg = parseEnvFile(gdevConfigFile);
   const base = {
+    backend: (envCfg.GDEV_BACKEND || 'auto').toLowerCase(),
     account: envCfg.GDEV_ACCOUNT || '1',
     server: process.env.GDEV_SERVER || envCfg.GDEV_SERVER || 'DevBox',
     noMention: false,
-    mode: normalizeModel(envCfg.GDEV_MODE || 'auto'),
+    mode: normalizeModel(envCfg.GDEV_MODE || 'keep'),
     thinking: normalizeThinking(envCfg.GDEV_THINKING) || '',
     yolo: (envCfg.GDEV_YOLO ?? '1') === '1',
     timeoutSec: 240,
@@ -142,39 +179,62 @@ function extractInputText(input) {
   return parts.join('\n').trim();
 }
 
-function parseGeminiChatUrl(raw) {
+function parseGeminiChatUrl(raw, fallbackAccount = '1') {
   const s = String(raw || '').trim().replace(/^<|>$/g, '');
   const m = /^https?:\/\/gemini\.google\.com\/(?:u\/(\d+)\/)?app\/([a-z0-9]+)/i.exec(s);
-  if (!m) return null;
-  const account = m[1] ?? '0';
-  const chatId = m[2];
-  return { account, chatId, url: `https://gemini.google.com/u/${account}/app/${chatId}` };
+  if (m) {
+    const account = m[1] ?? '0';
+    const chatId = m[2];
+    return { account, chatId, url: `https://gemini.google.com/u/${account}/app/${chatId}` };
+  }
+  if (/^[a-f0-9]{12,32}$/i.test(s)) {
+    const account = String(fallbackAccount || '1');
+    return { account, chatId: s, url: `https://gemini.google.com/u/${account}/app/${s}` };
+  }
+  return null;
 }
 
 function formatStatus(prefs) {
+  const { backend, axStatus } = resolveLiveBackend(prefs);
   const st = loadGdevState();
-  const url = st.urls?.[prefs.account] || '（新对话）';
-  const accLabel = prefs.account === '1' ? '/u/1 (Ultra)' : prefs.account === '0' ? '/u/0 (Pro)' : `/u/${prefs.account}`;
   const thinkLabel = prefs.thinking ? ({ low: '低 (low)', medium: '中 (medium)', high: '高 (high)' }[prefs.thinking] || prefs.thinking) : '默认';
+  let headerLines;
+  if (backend === 'app' && axStatus?.ok) {
+    headerLines = [
+      '当前 Gemini 驱动模式：原生 macOS Gemini.app（零浏览器）',
+      `- 当前对话：${axStatus.window_title || '-'}`,
+      `- 当前模型：${(axStatus.model_desc || '-').replace(/，选择模型$/, '')}`,
+      `- MCP：${prefs.noMention || !prefs.server ? '关闭' : prefs.server}`,
+      `- 自动确认（yolo）：${prefs.yolo ? '开' : '关'}`,
+    ];
+  } else {
+    const fallbackNote =
+      backend === 'app'
+        ? `原生 Gemini.app（未就绪：${axStatus?.error || 'unknown'}）`
+        : `ego 浏览器${axStatus?.error === 'ax_not_trusted' ? '（Mac GdevAX 未授辅助功能权限，已自动回退）' : ''}`;
+    const accLabel = prefs.account === '1' ? '/u/1 (Ultra)' : prefs.account === '0' ? '/u/0 (Pro)' : `/u/${prefs.account}`;
+    headerLines = [
+      `当前 Gemini 驱动模式：${fallbackNote}`,
+      `- 账号：${accLabel}`,
+      `- MCP：${prefs.noMention || !prefs.server ? '关闭' : '@' + prefs.server}`,
+      `- 模型 / 思考等级：${prefs.mode} / ${thinkLabel}`,
+      `- 自动确认（yolo）：${prefs.yolo ? '开' : '关'}`,
+      `- 当前对话：${st.urls?.[prefs.account] || '（新对话）'}`,
+    ];
+  }
   return [
-    `当前 Gemini 网页端配置：`,
-    `- 账号：${accLabel}`,
-    `- MCP：${prefs.noMention || !prefs.server ? '关闭' : '@' + prefs.server}`,
-    `- 模型 / 思考等级：${prefs.mode} / ${thinkLabel}`,
-    `- 自动确认（yolo）：${prefs.yolo ? '开' : '关'}`,
-    `- 当前对话：${url}`,
-    ``,
-    `可用快捷指令（发给本会话）：`,
-    `/model [模型] [思考等级]  切换模型与思考模式（如 /model auto、/model carbon high、/model neon medium、/model high）`,
-    `/open <网页链接>  接管浏览器里已有的 Gemini 老对话`,
-    `/gnew  新开一条 Gemini 网页对话（避免与飞书 /new 冲突）`,
-    `/u0    切到 Pro 账号 (/u/0)`,
-    `/u1    切到 Ultra 账号 (/u/1)`,
-    `/server off 或 /server <名称>  开关 MCP`,
-    `/yolo  开关工具自动确认`,
-    `/url   查看当前网页对话链接`,
-    `/close 关闭后台浏览器任务空间`,
-    `/gstatus 查看当前配置与状态`,
+    ...headerLines,
+    '',
+    '可用快捷指令：',
+    '/gsessions  列出原生 Gemini.app 实时会话列表',
+    '/resume <编号|标题|链接>  切换或恢复对话（同 /open）',
+    '/gnew  新开一条 Gemini 对话',
+    '/model [模型] [思考等级]  切换模型（auto / helium / neon / carbon + low/medium/high / keep）',
+    '/backend <auto|app|ego>  切换原生 App 或 ego 浏览器后端',
+    '/server off 或 /server DevBox  开关 MCP',
+    '/yolo  开关工具自动确认',
+    '/url   查看当前对话状态/链接',
+    '/gstatus 查看当前配置与状态',
   ].join('\n');
 }
 
@@ -221,7 +281,7 @@ function runGdevCommand(args, run) {
     const env = {
       ...process.env,
       HOME: os.homedir(),
-      PATH: `${path.dirname(nodeBin)}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+      PATH: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
     };
     const child = spawn(nodeBin, [gdevScript, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     if (run) run.child = child;
@@ -245,19 +305,58 @@ async function executeTurn(run, promptText) {
   if (trimmed === '/gstatus' || trimmed === '/ghelp') {
     return finishTurn(run, 'completed', formatStatus(prefs));
   }
+  if (trimmed === '/gsessions' || trimmed === '/gls') {
+    const { backend, axStatus } = resolveLiveBackend(prefs);
+    if (backend === 'app' && axStatus?.ok) {
+      return finishTurn(run, 'completed', formatSidebarList(runAxSync(['sidebar'])));
+    }
+    const st = loadGdevState();
+    return finishTurn(run, 'completed', `当前为 ego 浏览器模式，已保存对话：\n${JSON.stringify(st.urls || {}, null, 2)}`);
+  }
+  if (trimmed === '/backend' || trimmed.startsWith('/backend ')) {
+    const b = trimmed.slice('/backend'.length).trim().toLowerCase();
+    if (!b) {
+      const { backend, axStatus } = resolveLiveBackend(prefs);
+      return finishTurn(run, 'completed', `当前配置后端：${prefs.backend || 'auto'}，实际生效：${backend}${axStatus?.ok ? `（${axStatus.window_title}）` : axStatus?.error ? `（ax: ${axStatus.error}）` : ''}\n用法：/backend auto | /backend app | /backend ego`);
+    }
+    if (!['auto', 'app', 'ego'].includes(b)) {
+      return finishTurn(run, 'completed', '无效后端，可选：auto / app / ego');
+    }
+    prefs.backend = b;
+    savePrefs(prefs);
+    const { backend, axStatus } = resolveLiveBackend(prefs);
+    return finishTurn(run, 'completed', `已设置后端偏好为 ${b}（当前生效：${backend}${axStatus?.ok ? `，${axStatus.window_title}` : axStatus?.error ? `，提示：${axStatus.error}` : ''}）。`);
+  }
   if (trimmed === '/url') {
+    const { backend, axStatus } = resolveLiveBackend(prefs);
+    if (backend === 'app' && axStatus?.ok) {
+      return finishTurn(run, 'completed', `当前原生 Gemini.app 对话：\n- 标题：${axStatus.window_title}\n- 模型：${(axStatus.model_desc || '-').replace(/，选择模型$/, '')}\n- 行数：${axStatus.total_chat_rows}`);
+    }
     const st = loadGdevState();
     const url = st.urls?.[prefs.account] || `https://gemini.google.com/u/${prefs.account}/app（尚未创建）`;
     return finishTurn(run, 'completed', `当前 /u/${prefs.account} 对话链接：\n${url}`);
   }
-  if (trimmed === '/open' || trimmed.startsWith('/open ')) {
-    const raw = trimmed.slice('/open'.length).trim();
-    const parsed = parseGeminiChatUrl(raw);
+  if (trimmed === '/resume' || trimmed.startsWith('/resume ') || trimmed === '/open' || trimmed.startsWith('/open ')) {
+    const raw = trimmed.replace(/^\/(resume|open)/, '').trim();
+    const { backend, axStatus } = resolveLiveBackend(prefs);
+    const isWebUrl = /^https?:\/\/gemini\.google\.com\//i.test(raw);
+    if (!raw && backend === 'app' && axStatus?.ok) {
+      return finishTurn(run, 'completed', formatSidebarList(runAxSync(['sidebar'])));
+    }
+    if (backend === 'app' && axStatus?.ok && raw && !isWebUrl) {
+      const sel = /^\d+$/.test(raw) ? runAxSync(['select', '--index', raw]) : runAxSync(['select', '--match', raw]);
+      if (!sel.ok) {
+        return finishTurn(run, 'completed', `未找到匹配的原生 Gemini.app 会话「${raw}」(${sel.error || 'not_found'})。\n\n${formatSidebarList(runAxSync(['sidebar']))}`);
+      }
+      const stNow = runAxSync(['status']);
+      return finishTurn(run, 'completed', `✅ 已切换到原生 Gemini.app 会话：${stNow.window_title || sel.window_title}\n当前模型：${(stNow.model_desc || '-').replace(/，选择模型$/, '')}\n\n之后直接发消息就会在这条对话里继续聊。`);
+    }
+    const parsed = parseGeminiChatUrl(raw, prefs.account);
     if (!parsed) {
       return finishTurn(
         run,
         'completed',
-        '请提供有效的 Gemini 网页对话链接，例如：\n/open https://gemini.google.com/u/1/app/xxxxxxxxxxxx'
+        '请提供有效的会话编号/标题（原生 App 模式）或 Gemini 网页链接/ID（浏览器模式），例如：\n/resume 1\n/resume 项目状态检查\n/resume https://gemini.google.com/u/1/app/0123456789abcdef'
       );
     }
     prefs.account = parsed.account;
@@ -276,6 +375,14 @@ async function executeTurn(run, promptText) {
     );
   }
   if (trimmed === '/gnew') {
+    const { backend, axStatus } = resolveLiveBackend(prefs);
+    if (backend === 'app' && axStatus?.ok) {
+      const nc = runAxSync(['new-chat']);
+      if (nc.ok) {
+        return finishTurn(run, 'completed', `✅ 已在原生 Gemini.app 新开对话（${nc.window_title}，当前模型：${(nc.model_desc || '-').replace(/，选择模型$/, '')}）。`);
+      }
+      return finishTurn(run, 'completed', `原生 Gemini.app 新建对话失败：${nc.error || 'unknown'}`);
+    }
     const st = loadGdevState();
     if (st.urls) delete st.urls[prefs.account];
     if (st.account === prefs.account) st.url = null;
@@ -334,6 +441,20 @@ async function executeTurn(run, promptText) {
     if (parsed.error) {
       return finishTurn(run, 'completed', parsed.error);
     }
+    const { backend: liveBackend, axStatus: liveAx } = resolveLiveBackend(prefs);
+    if (liveBackend === 'app' && liveAx?.ok && (parsed.mode !== 'keep' || parsed.thinking)) {
+      const mArgs = ['set-model'];
+      if (parsed.mode && parsed.mode !== 'keep') mArgs.push('--model', parsed.mode);
+      if (parsed.thinking && parsed.mode !== 'auto') mArgs.push('--thinking', parsed.thinking);
+      const sm = runAxSync(mArgs, 15000);
+      if (sm.ok) {
+        prefs.mode = 'keep';
+        prefs.thinking = '';
+        savePrefs(prefs);
+        return finishTurn(run, 'completed', `✅ 原生 Gemini.app 已切换模型：${(sm.model_desc || '-').replace(/，选择模型$/, '')}`);
+      }
+      return finishTurn(run, 'completed', `原生 Gemini.app 切换模型失败：${sm.error || 'unknown'}`);
+    }
     prefs.mode = parsed.mode;
     prefs.thinking = parsed.thinking;
     if (prefs.autoPausedMention) {
@@ -371,7 +492,7 @@ async function executeTurn(run, promptText) {
     actualPrompt = actualPrompt.slice(6).trim();
   }
 
-  const args = ['-u', String(prefs.account), '--model', String(prefs.mode), '-t', String(prefs.timeoutSec || 240)];
+  const args = ['--backend', String(prefs.backend || 'auto'), '-u', String(prefs.account), '--model', String(prefs.mode), '-t', String(prefs.timeoutSec || 240)];
   if (prefs.thinking) args.push('--thinking', String(prefs.thinking));
   if (forceNew) args.push('-n');
   if (prefs.noMention || !prefs.server) args.push('--no-mention');
@@ -440,7 +561,7 @@ function handlePeer(peer) {
 
     const threadId = m.params?.threadId;
     if (threadId !== gdevThreadId || !allowedMethods.has(m.method)) {
-      return reject(m.id, '此本机 Gemini 网页中继仅允许操作已绑定的 Gemini 会话');
+      return reject(m.id, '此本机 Gemini 网页中继仅允许操作已绑定的 36-Gemini 会话');
     }
 
     const reply = result => send({ id: m.id, result });
