@@ -766,6 +766,26 @@ function completeFeishuRun(run, status, text, errorMessage = null, opts = {}) {
   if (status === 'completed' && normalized && !opts.isSlashCommand) {
     recordDeliveredHash(normalized);
   }
+  if (run.isNativeGoal) {
+    const prefs = loadPrefs();
+    const answerText = normalized || (errorMessage ? `⚠️ Goal 异常结束：${errorMessage}` : '');
+    if (answerText && prefs.nativeSyncMode !== 'off') {
+      const targetTid = findBoundThread({ convId: run.convId, title: run.geminiTitle }, prefs.mcpPrefix);
+      enqueueNativeEvent({
+        id: `gdev-goal-${Date.now()}-${randomBytes(3).toString('hex')}`,
+        type: 'reply',
+        threadId: targetTid,
+        convId: run.convId || '',
+        geminiTitle: run.geminiTitle || '',
+        modelLabel: run.modelLabel || '',
+        userPrompt: run.goal ? `/goal ${compactOneLine(run.goal.text, 100)}` : '',
+        answer: answerText,
+        replyHash: sha256Short(answerText),
+        createdAt: Date.now(),
+      });
+    }
+    return;
+  }
   const nowSec = Math.floor(Date.now() / 1000);
   const items = [];
   if (text) {
@@ -1510,7 +1530,10 @@ function detectMcpUsageForNative({ convId = '', title = '' }, insp, prefs, turnS
   const seen = getSeenRecord(convId, title);
   if (seen?.isMcp) return { isMcp: true, reason: 'previously_mcp' };
   const serverName = String(prefs.server || '').trim();
-  const userText = String(insp?.last_user_text || '');
+  const userText = String(insp?.last_user_text || '').trim();
+  if (/^\/goal\s+/i.test(userText)) {
+    return { isMcp: true, reason: 'goal_command' };
+  }
   if (serverName && userText.toLowerCase().includes(serverName.toLowerCase())) {
     return { isMcp: true, reason: 'prompt_mention' };
   }
@@ -1596,6 +1619,79 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
   saveStore();
 
   const boundThreadId = findBoundThread({ convId, title: finalTitle }, prefs.mcpPrefix);
+  const rawUserPrompt = String(insp.last_user_text || '').trim();
+  const isGoalTrigger = /^\/goal\s+/i.test(rawUserPrompt);
+  const goalAlreadyDone = /^\s*GOAL_DONE\b/m.test(replyText) || /^\s*GOAL_BLOCKED\b/m.test(replyText);
+
+  if (isGoalTrigger && !goalAlreadyDone && !findRunForChat(convId, finalTitle)) {
+    const { maxRounds, goalText } = parseGoalCommand(rawUserPrompt.slice('/goal'.length).trim());
+    if (goalText && maxRounds > 1) {
+      enqueueNativeEvent({
+        id: `gdev-evt-${now}-${randomBytes(3).toString('hex')}`,
+        type: 'reply',
+        threadId: boundThreadId,
+        convId,
+        geminiTitle: finalTitle,
+        modelLabel: cleanModelDesc(insp.model_desc),
+        userPrompt: compactOneLine(rawUserPrompt, 120),
+        answer: `🔄 **已自动接管 App/网页发起的 Goal 模式**（已完成第 1/${maxRounds} 轮，正在自动续跑第 2/${maxRounds} 轮；在本话题发「停止」或 \`/goal stop\` 可中断）\n\n---\n${replyText}`,
+        replyHash,
+        createdAt: now,
+      });
+
+      const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+      let ready = true;
+      if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
+        const sel = await selectChatAndVerify({ convId, title: finalTitle }, prefs, { maxAttempts: 2 });
+        ready = Boolean(sel.ok);
+        if (ready) await sleep(250);
+      }
+      if (ready) {
+        const round2Prompt = buildGoalRoundPrompt(goalText, 2, maxRounds);
+        const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: round2Prompt, timeoutMs: 18000 });
+        if (restoreConvId && restoreConvId !== convId) {
+          await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+        } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
+          await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+        }
+        if (sendRes?.ok) {
+          const nativeTid = `native-goal:${key}`;
+          const goalRun = {
+            id: randomUUID(),
+            threadId: nativeTid,
+            isNativeGoal: true,
+            prompt: rawUserPrompt,
+            startedAtMs: Date.now(),
+            interrupted: false,
+            child: null,
+            detailTimer: null,
+            backend: 'app',
+            convId: convId || '',
+            geminiTitle: finalTitle || '',
+            modelLabel: cleanModelDesc(insp.model_desc),
+            isMcpRun: true,
+            beforeAssistantCount: assistCount,
+            beforeTotalRows: totalRows,
+            beforeLastHash: replyHash,
+            sawGenerating: Boolean(sendRes.is_generating),
+            idleConfirmTicks: 0,
+            seenToolCount: 0,
+            lastCheckedAt: Date.now(),
+            goal: {
+              text: goalText,
+              round: 2,
+              maxRounds,
+              startedAtMs: turnStartMs,
+              history: [{ round: 1, snippet: compactOneLine(replyText, 120) }],
+            },
+          };
+          inFlightRuns.set(nativeTid, goalRun);
+        }
+      }
+      return;
+    }
+  }
+
   enqueueNativeEvent({
     id: `gdev-evt-${now}-${randomBytes(3).toString('hex')}`,
     type: 'reply',
@@ -1978,6 +2074,16 @@ async function executeTurn(run, promptText) {
 
   if (trimmed === '/goal' || trimmed.startsWith('/goal ')) {
     const arg = trimmed.slice('/goal'.length).trim();
+    if (arg === 'stop' || arg === '停止') {
+      const bound = isTopicThread(threadId) ? store.bindings[threadId] : null;
+      const targetRun = (bound ? findRunForChat(bound.convId, bound.geminiTitle) : null) || [...inFlightRuns.values()].find(r => r.goal && r.isNativeGoal);
+      if (!targetRun) {
+        return completeFeishuRun(run, 'completed', '当前没有正在运行的 App/网页 Goal 任务。', null, { isSlashCommand: true });
+      }
+      targetRun.interrupted = true;
+      completeFeishuRun(targetRun, 'interrupted', `⏹ 已停止 Goal 自动续跑（${targetRun.geminiTitle || '当前对话'} · 第 ${targetRun.goal?.round || 1}/${targetRun.goal?.maxRounds || 10} 轮）。`);
+      return completeFeishuRun(run, 'completed', `⏹ 已停止「${targetRun.geminiTitle || '当前对话'}」的 Goal 自动续跑。`, null, { isSlashCommand: true });
+    }
     if (!arg || arg === 'status') {
       const activeGoals = [...inFlightRuns.values()].filter(r => r.goal);
       if (!activeGoals.length) {
