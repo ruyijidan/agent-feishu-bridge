@@ -1091,7 +1091,7 @@ function findRunForChat(convId, cleanTitle) {
 
 function findPendingConvRun() {
   for (const run of inFlightRuns.values()) {
-    if (run.backend === 'app' && !run.convId) return run;
+    if (run.backend === 'app' && !run.convId && run.awaitingNewConv === true) return run;
   }
   return null;
 }
@@ -1261,6 +1261,7 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
     run.prevTopTitles = prevTopTitles;
     run.convId = resolvedConvId || '';
     run.geminiTitle = resolvedTitle || '';
+    run.awaitingNewConv = Boolean(shouldCreateNew && !resolvedConvId);
     run.isMcpRun = !prefs.noMention && Boolean(prefs.server);
     run.sawGenerating = Boolean(sendRes.is_generating);
     run.lastCheckedAt = Date.now();
@@ -1777,6 +1778,7 @@ async function monitorTick() {
         if ((top.conv_id && !(pendingRun.prevConvIds || new Set()).has(top.conv_id)) || (!top.conv_id && top.title && !(pendingRun.prevTopTitles || []).includes(top.title))) {
           pendingRun.convId = top.conv_id || '';
           pendingRun.geminiTitle = top.title || '';
+          pendingRun.awaitingNewConv = false;
           if (isTopicThread(pendingRun.threadId)) {
             bindTopic(pendingRun.threadId, { convId: pendingRun.convId, geminiTitle: pendingRun.geminiTitle });
           }
@@ -2591,6 +2593,7 @@ function handlePeer(peer) {
         }
         const promptText = extractInputText(m.params?.input);
         if (!promptText) return send({ id: m.id, error: { code: -32000, message: '指令内容不能为空' } });
+        const preBound = isTopicThread(threadId) ? store.bindings[threadId] : null;
         const run = {
           id: randomUUID(),
           threadId,
@@ -2600,8 +2603,9 @@ function handlePeer(peer) {
           child: null,
           detailTimer: null,
           backend: 'app',
-          convId: '',
-          geminiTitle: '',
+          convId: preBound?.convId || '',
+          geminiTitle: preBound?.geminiTitle || '',
+          awaitingNewConv: false,
         };
         inFlightRuns.set(threadId, run);
         reply({ turn: { id: run.id, status: 'inProgress' } });
