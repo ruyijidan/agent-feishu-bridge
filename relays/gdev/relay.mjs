@@ -486,10 +486,12 @@ function saveStore() {
     seenEntries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
     store.seenByKey = Object.fromEntries(seenEntries.slice(0, MAX_SEEN_CHATS));
   }
-  const cutoff = Date.now() - 10 * 60_000;
-  for (const [h, ts] of Object.entries(store.recentDeliveredHashes)) {
-    if (ts < cutoff) delete store.recentDeliveredHashes[h];
-  }
+  const cutoff = Date.now() - 24 * 60 * 60_000;
+  const keptHashes = Object.entries(store.recentDeliveredHashes)
+    .filter(([, ts]) => ts >= cutoff)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 400);
+  store.recentDeliveredHashes = Object.fromEntries(keptHashes);
   if (store.pendingEvents.length > MAX_PENDING_EVENTS) {
     store.pendingEvents = store.pendingEvents.slice(-MAX_PENDING_EVENTS);
   }
@@ -511,7 +513,7 @@ function recordDeliveredHash(text) {
 function wasRecentlyDelivered(hash) {
   if (!hash) return false;
   const ts = store.recentDeliveredHashes[hash];
-  return Boolean(ts && Date.now() - ts < 10 * 60_000);
+  return Boolean(ts && Date.now() - ts < 24 * 60 * 60_000);
 }
 
 function chatKey(convId, title) {
@@ -565,15 +567,21 @@ function recordChatBaseline({ convId = '', title = '' }, info, { isMcp = undefin
   const key = chatKey(convId, title);
   if (!key || !info) return;
   const prev = store.seenByKey[key] || (title ? store.seenByKey[title] : null) || {};
+  const nextAssistCount = Number.isFinite(info.assistant_count) ? info.assistant_count : (prev.assistantCount || 0);
+  const nextTotalRows = Number.isFinite(info.total_chat_rows) ? info.total_chat_rows : (prev.totalChatRows || 0);
+  const regressed = Boolean(
+    (prev.assistantCount && nextAssistCount < prev.assistantCount) ||
+    (prev.totalChatRows && nextTotalRows < prev.totalChatRows)
+  );
   const assistHash = sha256Short(info.last_assistant_text || '');
   const userHash = sha256Short(info.last_user_text || '');
   store.seenByKey[key] = {
     convId: convId || prev.convId || '',
     title: title || prev.title || '',
-    assistantCount: Number.isFinite(info.assistant_count) ? info.assistant_count : (prev.assistantCount || 0),
-    totalChatRows: Number.isFinite(info.total_chat_rows) ? info.total_chat_rows : (prev.totalChatRows || 0),
-    lastAssistantHash: assistHash || prev.lastAssistantHash || '',
-    lastUserHash: userHash || prev.lastUserHash || '',
+    assistantCount: Math.max(prev.assistantCount || 0, nextAssistCount),
+    totalChatRows: Math.max(prev.totalChatRows || 0, nextTotalRows),
+    lastAssistantHash: regressed ? (prev.lastAssistantHash || assistHash || '') : (assistHash || prev.lastAssistantHash || ''),
+    lastUserHash: regressed ? (prev.lastUserHash || userHash || '') : (userHash || prev.lastUserHash || ''),
     isMcp: isMcp !== undefined ? Boolean(isMcp) : Boolean(prev.isMcp || hasMcpPrefix(title, DEFAULT_MCP_PREFIX)),
     updatedAt: Date.now(),
   };
@@ -1542,6 +1550,14 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
     if (!entry) markBgRunning(convId, title, now);
     else if (now - entry.addedAt > 12 * 60_000) bgRunningByKey.delete(key);
     else entry.lastPeekAt = now;
+    return;
+  }
+
+  const assistCount = Number(insp.assistant_count || 0);
+  const totalRows = Number(insp.total_chat_rows || 0);
+  if (prev && ((prev.assistantCount && assistCount < prev.assistantCount) || (prev.totalChatRows && totalRows < prev.totalChatRows))) {
+    // Scrolled-up / NSTableView-virtualized viewport omits bottom rows — never emit a stale mid-chat message!
+    bgRunningByKey.delete(key);
     return;
   }
 
