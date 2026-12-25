@@ -10,14 +10,15 @@ process.umask(0o077);
 
 export const gdevThreadId = (process.env.GDEV_THREAD_ID || '').trim();
 if (!gdevThreadId) throw new Error('Missing GDEV_THREAD_ID');
+export const gdevThreadPrefix = (process.env.GDEV_THREAD_PREFIX || 'gdev:').trim();
 
-const stateDir = process.env.BRIDGE_STATE_DIR || '/var/lib/agent-feishu-bridge';
-const routeName = (process.env.GDEV_ROUTE_NAME || 'gdev').trim();
+const stateDir = process.env.BRIDGE_STATE_DIR || process.env.GDEV_STATE_DIR || '/var/lib/agent-feishu-bridge';
+const routeName = (process.env.GDEV_ROUTE_NAME || process.env.GDEV_SOCKET_PREFIX || 'gdev').trim();
 const socketPath = path.join(stateDir, `${routeName}-${randomBytes(6).toString('hex')}.sock`);
-const endpointFile = path.join(stateDir, `${routeName}.endpoint`);
+const endpointFile = path.join(stateDir, process.env.GDEV_ENDPOINT_NAME || `${routeName}.endpoint`);
 const tempEndpoint = `${socketPath}.endpoint`;
-const prefsFile = path.join(stateDir, `${routeName}-prefs.json`);
-const turnsFile = path.join(stateDir, `${routeName}-turns.json`);
+const prefsFile = path.join(stateDir, process.env.GDEV_PREFS_NAME || `${routeName}-prefs.json`);
+const topicsFile = path.join(stateDir, process.env.GDEV_TOPICS_NAME || `${routeName}-topics.json`);
 const gdevStateFile = process.env.GDEV_CLI_STATE_FILE || path.join(os.homedir(), '.cache', 'gdev', 'state.json');
 const gdevConfigFile = process.env.GDEV_CLI_CONFIG_FILE || path.join(os.homedir(), '.config', 'gdev', 'config.env');
 const nodeBin = process.env.GDEV_NODE_BIN || process.execPath;
@@ -27,13 +28,13 @@ const cwd = process.env.GDEV_CWD || path.resolve(path.dirname(gdevScript), '..')
 const auditLogFile = process.env.GDEV_AUDIT_LOG || path.join(cwd, 'data', 'audit.log');
 
 const DEFAULT_TIMEOUT_SEC = Math.max(60, Math.min(3600, Number(process.env.GDEV_TIMEOUT_SEC) || 600));
-const MAX_STORED_TURNS = 100;
-const MAX_SEEN_WINDOWS = 50;
-const IDLE_POLL_MS = 12_000;
-const ACTIVE_NATIVE_POLL_MS = 5_000;
-const BACKOFF_POLL_MS = 30_000;
-const FEISHU_PROGRESS_POLL_MS = 5_000;
-const FEISHU_HEARTBEAT_MS = 25_000;
+const MAX_TURNS_PER_THREAD = 40;
+const MAX_SEEN_WINDOWS = 80;
+const MAX_PENDING_EVENTS = 60;
+const IDLE_MONITOR_MS = 10_000;
+const BUSY_MONITOR_MS = 5_000;
+const BACKOFF_MONITOR_MS = 30_000;
+const HEARTBEAT_PROGRESS_MS = 25_000;
 
 const allowedMethods = new Set([
   'thread/read',
@@ -42,7 +43,26 @@ const allowedMethods = new Set([
   'turn/start',
   'turn/steer',
   'turn/interrupt',
+  'gdev/events/poll',
+  'gdev/events/ack',
+  'gdev/bindTopic',
+  'gdev/unbindTopic',
 ]);
+
+function ownsThreadId(threadId) {
+  if (typeof threadId !== 'string' || !threadId) return false;
+  if (threadId === gdevThreadId) return true;
+  if (gdevThreadPrefix && threadId.startsWith(gdevThreadPrefix)) return true;
+  return false;
+}
+
+function isTopicThread(threadId) {
+  return Boolean(gdevThreadPrefix && typeof threadId === 'string' && threadId.startsWith(gdevThreadPrefix) && threadId !== `${gdevThreadPrefix}control`);
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
@@ -66,6 +86,12 @@ function cleanModelDesc(desc) {
   return String(desc || '').replace(/[，,]?\s*(选择模型|Choose model|Select model)$/i, '').trim();
 }
 
+function stripGeminiWindowTitle(winTitle) {
+  const s = String(winTitle || '').trim();
+  if (!s || s === 'Gemini') return '';
+  return s.replace(/^Gemini\s*[-–—]\s*/, '').trim();
+}
+
 function compactOneLine(text, maxLen = 110) {
   const s = String(text || '').replace(/\s+/g, ' ').trim();
   if (!s) return '';
@@ -84,7 +110,7 @@ function runAxSync(args, timeoutMs = 10000) {
   }
 }
 
-function runAxAsync(args, timeoutMs = 10000) {
+function runAxAsync(args, { stdinText = null, timeoutMs = 12000 } = {}) {
   return new Promise(resolve => {
     let stdout = '';
     let stderr = '';
@@ -96,7 +122,7 @@ function runAxAsync(args, timeoutMs = 10000) {
     };
     let child;
     try {
-      child = spawn(gdevAxBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(gdevAxBin, args, { stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (err) {
       return finish({ ok: false, error: err.message });
     }
@@ -105,6 +131,12 @@ function runAxAsync(args, timeoutMs = 10000) {
       finish({ ok: false, error: 'ax_timeout' });
     }, timeoutMs);
     timer.unref();
+    if (stdinText !== null && child.stdin) {
+      try {
+        child.stdin.write(stdinText);
+        child.stdin.end();
+      } catch {}
+    }
     child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
     child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
     child.on('error', err => {
@@ -124,27 +156,20 @@ function runAxAsync(args, timeoutMs = 10000) {
   });
 }
 
-function resolveLiveBackend(prefs) {
-  const wanted = (prefs.backend || 'auto').toLowerCase();
-  if (wanted === 'ego') return { backend: 'ego', axStatus: null };
-  const st = runAxSync(['status'], 6000);
-  if (st.ok && st.ax_trusted && st.app_found) return { backend: 'app', axStatus: st };
-  if (wanted === 'app') return { backend: 'app', axStatus: st };
-  return { backend: 'ego', axStatus: st };
-}
-
-function formatSidebarList(sb) {
-  if (!sb || !sb.ok) return `无法读取原生 Gemini.app 会话列表：${sb?.error || 'unknown'}`;
-  const items = sb.items || [];
-  if (!items.length) return `当前 Gemini.app 侧边栏暂无会话（窗口：${sb.active_window_title || '-'}）。`;
-  const lines = [`原生 Gemini.app 实时会话列表（当前：${sb.active_window_title || '-'}）：`];
-  for (const it of items.slice(0, 20)) {
-    const cur = sb.active_window_title && sb.active_window_title.includes(it.title) ? ' [当前]' : '';
-    const st = it.status && it.status !== 'idle' ? ` (${it.status})` : '';
-    lines.push(`${it.index}. ${it.title}${cur}${st}`);
-  }
-  lines.push('', '发送 /resume <编号或标题> 可直接切换对话，例如：/resume 1');
-  return lines.join('\n');
+// Short async UI lock: ONLY held during brief UI operations (submit/select/inspect/approve, ~1-5s),
+// NEVER while waiting for Gemini's multi-minute cloud generation!
+let uiLockTail = Promise.resolve();
+function withUiLock(fn) {
+  const prev = uiLockTail;
+  let release;
+  uiLockTail = new Promise(resolve => { release = resolve; });
+  return prev.catch(() => {}).then(async () => {
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  });
 }
 
 function readRecentMcpTools(sinceMs) {
@@ -167,11 +192,7 @@ function readRecentMcpTools(sinceMs) {
       if (ev.method !== 'tools/call') continue;
       const tsMs = Date.parse(ev.ts || '');
       if (!Number.isFinite(tsMs) || tsMs < sinceMs) continue;
-      tools.push({
-        tsMs,
-        tool: String(ev.tool || 'unknown'),
-        project: ev.project ? String(ev.project) : '',
-      });
+      tools.push({ tsMs, tool: String(ev.tool || 'unknown') });
     }
     return tools;
   } catch {
@@ -268,46 +289,124 @@ function savePrefs(prefs) {
   writeJsonAtomic(prefsFile, prefs);
 }
 
-function loadTurnsStore() {
+function loadTopicsStore() {
   const empty = {
-    version: 1,
-    turns: [],
-    seenByWindow: {},
-    lastWindowTitle: '',
-    lastFeishuReplyHash: '',
-    lastFeishuCompletedAt: 0,
+    version: 2,
+    bindings: {}, // threadId -> { geminiTitle, updatedAt }
+    seenByTitle: {}, // cleanTitle -> { assistantCount, totalChatRows, lastAssistantHash, lastUserHash, updatedAt }
+    knownSidebarTitles: [],
+    prevSidebarOrder: [],
+    lastActiveTitle: '',
+    recentDeliveredHashes: {}, // hash -> timestampMs (for cross-path deduplication)
+    turnsByThread: {}, // threadId -> TurnRecord[]
+    pendingEvents: [], // undelivered native/web events for bridge topic group
   };
   try {
-    if (fs.existsSync(turnsFile)) {
-      const parsed = JSON.parse(fs.readFileSync(turnsFile, 'utf8'));
+    if (fs.existsSync(topicsFile)) {
+      const parsed = JSON.parse(fs.readFileSync(topicsFile, 'utf8'));
       return {
         ...empty,
         ...parsed,
-        turns: Array.isArray(parsed.turns) ? parsed.turns : [],
-        seenByWindow: parsed.seenByWindow && typeof parsed.seenByWindow === 'object' ? parsed.seenByWindow : {},
+        bindings: parsed.bindings && typeof parsed.bindings === 'object' ? parsed.bindings : {},
+        seenByTitle: parsed.seenByTitle && typeof parsed.seenByTitle === 'object' ? parsed.seenByTitle : {},
+        knownSidebarTitles: Array.isArray(parsed.knownSidebarTitles) ? parsed.knownSidebarTitles : [],
+        prevSidebarOrder: Array.isArray(parsed.prevSidebarOrder) ? parsed.prevSidebarOrder : [],
+        recentDeliveredHashes: parsed.recentDeliveredHashes && typeof parsed.recentDeliveredHashes === 'object' ? parsed.recentDeliveredHashes : {},
+        turnsByThread: parsed.turnsByThread && typeof parsed.turnsByThread === 'object' ? parsed.turnsByThread : {},
+        pendingEvents: Array.isArray(parsed.pendingEvents) ? parsed.pendingEvents : [],
       };
     }
   } catch {}
   return empty;
 }
 
-const turnsStore = loadTurnsStore();
+const store = loadTopicsStore();
 
-function saveTurnsStore() {
-  if (turnsStore.turns.length > MAX_STORED_TURNS) {
-    turnsStore.turns = turnsStore.turns.slice(-MAX_STORED_TURNS);
+function saveStore() {
+  // Prune seenByTitle
+  const seenEntries = Object.entries(store.seenByTitle);
+  if (seenEntries.length > MAX_SEEN_WINDOWS) {
+    seenEntries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+    store.seenByTitle = Object.fromEntries(seenEntries.slice(0, MAX_SEEN_WINDOWS));
   }
-  const winEntries = Object.entries(turnsStore.seenByWindow);
-  if (winEntries.length > MAX_SEEN_WINDOWS) {
-    winEntries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
-    turnsStore.seenByWindow = Object.fromEntries(winEntries.slice(0, MAX_SEEN_WINDOWS));
+  // Prune recentDeliveredHashes (> 10 min old)
+  const cutoff = Date.now() - 10 * 60_000;
+  for (const [h, ts] of Object.entries(store.recentDeliveredHashes)) {
+    if (ts < cutoff) delete store.recentDeliveredHashes[h];
   }
-  writeJsonAtomic(turnsFile, turnsStore);
+  // Prune pendingEvents
+  if (store.pendingEvents.length > MAX_PENDING_EVENTS) {
+    store.pendingEvents = store.pendingEvents.slice(-MAX_PENDING_EVENTS);
+  }
+  // Prune turns per thread
+  for (const [tid, list] of Object.entries(store.turnsByThread)) {
+    if (Array.isArray(list) && list.length > MAX_TURNS_PER_THREAD) {
+      store.turnsByThread[tid] = list.slice(-MAX_TURNS_PER_THREAD);
+    }
+  }
+  writeJsonAtomic(topicsFile, store);
 }
 
-function appendCompletedTurn(turnRecord) {
-  turnsStore.turns.push(turnRecord);
-  saveTurnsStore();
+function recordDeliveredHash(text) {
+  const h = sha256Short(text);
+  if (!h) return '';
+  store.recentDeliveredHashes[h] = Date.now();
+  return h;
+}
+
+function wasRecentlyDelivered(hash) {
+  if (!hash) return false;
+  const ts = store.recentDeliveredHashes[hash];
+  return Boolean(ts && Date.now() - ts < 10 * 60_000);
+}
+
+function findBoundThreadByTitle(cleanTitle) {
+  if (!cleanTitle) return null;
+  let best = null;
+  let bestTs = -1;
+  for (const [tid, b] of Object.entries(store.bindings)) {
+    if (b?.geminiTitle === cleanTitle && (b.updatedAt || 0) > bestTs) {
+      best = tid;
+      bestTs = b.updatedAt || 0;
+    }
+  }
+  return best;
+}
+
+function bindTopicTitle(threadId, cleanTitle) {
+  if (!isTopicThread(threadId) || !cleanTitle) return;
+  store.bindings[threadId] = {
+    geminiTitle: cleanTitle,
+    updatedAt: Date.now(),
+  };
+  if (!store.knownSidebarTitles.includes(cleanTitle)) {
+    store.knownSidebarTitles.push(cleanTitle);
+  }
+  saveStore();
+}
+
+function recordTitleBaseline(cleanTitle, info) {
+  if (!cleanTitle || !info) return;
+  const prev = store.seenByTitle[cleanTitle] || {};
+  const assistHash = sha256Short(info.last_assistant_text || '');
+  const userHash = sha256Short(info.last_user_text || '');
+  store.seenByTitle[cleanTitle] = {
+    assistantCount: Number.isFinite(info.assistant_count) ? info.assistant_count : (prev.assistantCount || 0),
+    totalChatRows: Number.isFinite(info.total_chat_rows) ? info.totalChatRows : (prev.totalChatRows || 0),
+    lastAssistantHash: assistHash || prev.lastAssistantHash || '',
+    lastUserHash: userHash || prev.lastUserHash || '',
+    updatedAt: Date.now(),
+  };
+  if (!store.knownSidebarTitles.includes(cleanTitle)) {
+    store.knownSidebarTitles.push(cleanTitle);
+  }
+  saveStore();
+}
+
+function appendTurnRecord(threadId, record) {
+  store.turnsByThread[threadId] ||= [];
+  store.turnsByThread[threadId].push(record);
+  saveStore();
 }
 
 function loadGdevState() {
@@ -341,9 +440,8 @@ function extractInputText(input) {
   const parts = [];
   for (const item of input) {
     if (!item) continue;
-    if (typeof item === 'string') {
-      parts.push(item);
-    } else if (typeof item === 'object') {
+    if (typeof item === 'string') parts.push(item);
+    else if (typeof item === 'object') {
       if (typeof item.text === 'string') parts.push(item.text);
       else if (item.type === 'localImage' && item.path) parts.push(`[本地图片: ${item.path}]`);
       else if (item.type === 'image' && item.url) parts.push(`[图片: ${item.url}]`);
@@ -352,380 +450,139 @@ function extractInputText(input) {
   return parts.join('\n').trim();
 }
 
-function formatStatus(prefs) {
+function formatSidebarList(sb, currentThreadId = null) {
+  if (!sb || !sb.ok) return `无法读取原生 Gemini.app 会话列表：${sb?.error || 'unknown'}`;
+  const items = sb.items || [];
+  if (!items.length) return `当前 Gemini.app 侧边栏暂无会话（窗口：${sb.active_window_title || '-'}）。`;
+  const activeClean = stripGeminiWindowTitle(sb.active_window_title);
+  const myBound = currentThreadId ? store.bindings[currentThreadId]?.geminiTitle : null;
+  const lines = [`原生 Gemini.app 实时会话列表（桌面当前：${activeClean || sb.active_window_title || '-'}）：`];
+  for (const it of items.slice(0, 20)) {
+    const tags = [];
+    if (myBound && it.title === myBound) tags.push('本话题');
+    else if (findBoundThreadByTitle(it.title)) tags.push('已有话题');
+    if (activeClean && it.title === activeClean) tags.push('桌面当前');
+    if (it.status && it.status !== 'idle') {
+      const statusMap = { running: '进行中', needs_attention: '待授权', completed: '已完成' };
+      tags.push(statusMap[it.status] || it.status);
+    }
+    const suffix = tags.length ? ` [${tags.join(' · ')}]` : '';
+    lines.push(`${it.index}. ${it.title}${suffix}`);
+  }
+  lines.push('', '在新话题发 /resume <编号或标题> 可将该对话绑定为独立话题，例如：/resume 1');
+  return lines.join('\n');
+}
+
+async function resolveLiveBackendAsync(prefs) {
+  const wanted = (prefs.backend || 'auto').toLowerCase();
+  if (wanted === 'ego') return { backend: 'ego', axStatus: null };
+  const st = await runAxAsync(['status'], { timeoutMs: 6000 });
+  if (st.ok && st.ax_trusted && st.app_found) return { backend: 'app', axStatus: st };
+  if (wanted === 'app') return { backend: 'app', axStatus: st };
+  return { backend: 'ego', axStatus: st };
+}
+
+async function formatStatus(prefs, threadId) {
   const st = loadGdevState();
-  const { backend, axStatus } = resolveLiveBackend(prefs);
+  const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
   const accLabel = prefs.account === '1' ? 'Ultra (/u/1)' : prefs.account === '0' ? 'Pro (/u/0)' : `/u/${prefs.account}`;
-  const url = st.urls?.[prefs.account] || '（尚未创建，将在下次发送时新建）';
+  const url = st.urls?.[prefs.account] || '（尚未创建）';
   const thinkLabel = prefs.thinking ? ({ low: '低 (low)', medium: '中 (medium)', high: '高 (high)' }[prefs.thinking] || prefs.thinking) : '默认';
-  const trackedWins = Object.keys(turnsStore.seenByWindow || {}).length;
+  const boundTitle = isTopicThread(threadId) ? (store.bindings[threadId]?.geminiTitle || '（尚未绑定，首条消息将新开对话）') : null;
   const lines = [
     '当前 Gemini 接入配置：',
     `- 驱动后端：${backend}（配置：${prefs.backend || 'auto'}${backend === 'app' ? ' · 原生 macOS Gemini.app，零浏览器/零额外 token' : ' · ego-browser'}）`,
   ];
+  if (boundTitle) {
+    lines.push(`- 本话题绑定对话：${boundTitle}`);
+  }
   if (backend === 'app' && axStatus?.ok) {
-    lines.push(`- 当前 App 会话：${axStatus.window_title || '-'}`);
-    lines.push(`- 当前 App 模型：${cleanModelDesc(axStatus.model_desc) || '-'}（状态：${axStatus.is_generating ? '生成中' : '空闲'}，行数：${axStatus.total_chat_rows ?? '-'}）`);
+    lines.push(`- 桌面当前窗口：${axStatus.window_title || '-'}`);
+    lines.push(`- 当前 App 模型：${cleanModelDesc(axStatus.model_desc) || '-'}`);
   } else {
-    lines.push(`- 浏览器账号：${accLabel}`);
-    lines.push(`- 模型 / 思考：${prefs.mode} / ${thinkLabel}`);
+    lines.push(`- 浏览器账号：${accLabel} · 模型：${prefs.mode} / ${thinkLabel}`);
     lines.push(`- 当前对话链接：${url}`);
   }
   lines.push(
+    `- 并发运行中任务数：${inFlightRuns.size}（已绑定话题数：${Object.keys(store.bindings).length}）`,
     `- MCP 工具：${prefs.noMention || !prefs.server ? '已关闭' : '@' + prefs.server}`,
     `- 自动确认工具（yolo）：${prefs.yolo ? '开' : '关'}`,
     `- 单轮超时上限：${prefs.timeoutSec || DEFAULT_TIMEOUT_SEC}s`,
-    `- 本机对话自动同步：${prefs.nativeSync === false ? '关' : `开（已跟踪 ${trackedWins} 个会话）`}`,
+    `- 网页/App 新任务自动分话题通知：${prefs.nativeSync === false ? '关' : '开'}`,
     '',
-    '可用命令（直接发送即可）：',
-    '- /gsessions：列出原生 Gemini.app 实时会话列表',
-    '- /resume <编号|标题|网页链接>：切换到指定会话',
-    '- /gnew：在原生 Gemini.app 立即新开对话',
+    '可用命令：',
+    '- /gsessions：列出原生 Gemini.app 实时会话与话题绑定状态',
+    '- /resume <编号|标题>：将本话题绑定到指定的已有对话',
+    '- /gnew：在本话题解绑并新开一条 Gemini 对话',
     '- /model <auto|helium|neon|carbon> [low|medium|high]：切换模型与思考等级',
+    '- /approve [once|always|deny]（或直接发 允许 / 始终允许 / 拒绝）：处理工具授权弹窗',
     '- /timeout <秒>：调整单轮最大等待时间（默认 600s）',
-    '- /sync [on|off]：开启/关闭本机 Gemini.app 对话自动推送到本群',
+    '- /sync [on|off]：开关网页/App 任务自动分话题通知',
     '- /backend <auto|app|ego>：切换驱动后端',
-    '- /server <名称|off>：修改或关闭 MCP 工具提示',
+    '- /server <名称|off>：修改或关闭 MCP 提示',
     '- /yolo：开关自动确认工具调用',
-    '- /url：查看当前对话标题/状态或网页链接',
     '- /gstatus：查看当前配置',
   );
   return lines.join('\n');
 }
 
 const subscribers = new Map();
-let active = null;
-let nativeInFlight = null;
-let nativeWatchRunning = false;
-let baselineSyncing = false;
+// Concurrent active Feishu runs keyed by threadId!
+const inFlightRuns = new Map();
+// Track background (web / Gemini.app) running titles -> { addedAt, lastPeekAt }
+const bgRunningTitles = new Map();
+const attentionAlerted = new Map(); // title -> timestampMs
+let monitorRunning = false;
 let consecutiveAxErrors = 0;
 
-function emit(method, params) {
+function emit(threadId, method, params = {}) {
   for (const send of subscribers.values()) {
-    send({ method, params: { threadId: gdevThreadId, ...params } });
+    send({ method, params: { threadId, ...params } });
   }
 }
 
-function recordWindowBaseline(info) {
-  const win = String(info?.window_title || '').trim();
-  if (!win) return;
-  const textHash = sha256Short(info.last_assistant_text || '');
-  const userHash = sha256Short(info.last_user_text || '');
-  const prev = turnsStore.seenByWindow[win] || {};
-  turnsStore.seenByWindow[win] = {
-    assistantCount: Number.isFinite(info.assistant_count) ? info.assistant_count : (prev.assistantCount || 0),
-    totalChatRows: Number.isFinite(info.total_chat_rows) ? info.total_chat_rows : (prev.totalChatRows || 0),
-    lastAssistantHash: textHash || prev.lastAssistantHash || '',
-    lastUserHash: userHash || prev.lastUserHash || '',
-    updatedAt: Date.now(),
-  };
-  turnsStore.lastWindowTitle = win;
-  saveTurnsStore();
+function enqueueNativeEvent(ev) {
+  // Deduplicate identical pending event
+  if (ev.replyHash && store.pendingEvents.some(x => x.replyHash === ev.replyHash)) return;
+  if (ev.type === 'attention' && store.pendingEvents.some(x => x.type === 'attention' && x.geminiTitle === ev.geminiTitle)) return;
+  store.pendingEvents.push(ev);
+  saveStore();
+  emit(`${gdevThreadPrefix}control`, 'gdev/events/ready', { count: store.pendingEvents.length });
 }
 
-async function refreshBaselineQuietly() {
-  baselineSyncing = true;
-  try {
-    const info = await runAxAsync(['inspect'], 10000);
-    if (info?.ok && info.ax_trusted && info.window_title) {
-      recordWindowBaseline(info);
-    }
-  } catch {}
-  finally {
-    baselineSyncing = false;
-  }
-}
-
-function finishTurn(run, status, text, errorMessage, opts = {}) {
-  if (active !== run) return;
-  if (run.progressTimer) {
-    clearInterval(run.progressTimer);
-    run.progressTimer = null;
-  }
+function completeFeishuRun(run, status, text, errorMessage = null, opts = {}) {
+  if (inFlightRuns.get(run.threadId) !== run) return;
+  inFlightRuns.delete(run.threadId);
   if (run.detailTimer) {
     clearTimeout(run.detailTimer);
     run.detailTimer = null;
   }
-  const normalizedOut = normalizeText(text);
-  if (status === 'completed' && normalizedOut && !opts.isSlashCommand) {
-    turnsStore.lastFeishuReplyHash = sha256Short(normalizedOut);
-    turnsStore.lastFeishuCompletedAt = Date.now();
-    saveTurnsStore();
+  const normalized = normalizeText(text);
+  if (status === 'completed' && normalized && !opts.isSlashCommand) {
+    recordDeliveredHash(normalized);
   }
-  active = null;
   const nowSec = Math.floor(Date.now() / 1000);
   const items = [];
   if (text) {
     const item = { type: 'agentMessage', phase: 'final_answer', text };
     items.push(item);
-    emit('item/completed', { turnId: run.id, item });
+    emit(run.threadId, 'item/completed', { turnId: run.id, item });
   }
-  const turnRecord = {
+  appendTurnRecord(run.threadId, {
     id: run.id,
     status,
     completedAt: nowSec,
     items,
-    meta: { source: opts.isSlashCommand ? 'feishu-cmd' : 'feishu' },
+    meta: { source: opts.isSlashCommand ? 'feishu-cmd' : 'feishu', geminiTitle: run.geminiTitle || '' },
     ...(errorMessage ? { error: { message: errorMessage } } : {}),
-  };
-  appendCompletedTurn(turnRecord);
-  emit('turn/completed', {
+  });
+  emit(run.threadId, 'turn/completed', {
     turn: {
       id: run.id,
       status,
       ...(errorMessage ? { error: { message: errorMessage } } : {}),
     },
   });
-  if (status === 'completed' && !opts.isSlashCommand) {
-    void refreshBaselineQuietly();
-  }
-}
-
-function startFeishuProgressWatcher(run, prefs, initialModelLabel = '') {
-  run.startedAtMs = Date.now();
-  run.seenToolCount = 0;
-  run.lastProgressEmitMs = 0;
-  run.detailTimer = null;
-  const serverName = prefs.noMention || !prefs.server ? 'MCP' : prefs.server;
-
-  run.progressTimer = setInterval(() => {
-    if (active !== run) {
-      clearInterval(run.progressTimer);
-      run.progressTimer = null;
-      return;
-    }
-    const tools = readRecentMcpTools(run.startedAtMs - 1000);
-    const newCount = tools.length;
-    const now = Date.now();
-
-    if (newCount > run.seenToolCount) {
-      for (let i = run.seenToolCount; i < newCount; i++) {
-        emit('item/started', {
-          turnId: run.id,
-          item: { type: 'mcpToolCall', name: tools[i].tool },
-        });
-      }
-      run.seenToolCount = newCount;
-      run.lastProgressEmitMs = now;
-      const modelNote = initialModelLabel ? `（${initialModelLabel}）` : '';
-      const detailText = `正在等待 Gemini 回复${modelNote}… ${summarizeRecentTools(tools, serverName)}`;
-      if (run.detailTimer) clearTimeout(run.detailTimer);
-      run.detailTimer = setTimeout(() => {
-        if (active !== run) return;
-        run.lastProgressEmitMs = Date.now();
-        emit('item/completed', {
-          turnId: run.id,
-          item: { type: 'agentMessage', phase: 'commentary', text: detailText },
-        });
-      }, 3600);
-      run.detailTimer.unref();
-      return;
-    }
-
-    if (now - run.lastProgressEmitMs >= FEISHU_HEARTBEAT_MS && now - run.startedAtMs >= 15_000) {
-      run.lastProgressEmitMs = now;
-      const modelNote = initialModelLabel ? `（${initialModelLabel}）` : '';
-      const toolPart = newCount > 0
-        ? ` · ${summarizeRecentTools(tools, serverName)}`
-        : ' · 模型正在思考或汇总结果';
-      emit('item/completed', {
-        turnId: run.id,
-        item: {
-          type: 'agentMessage',
-          phase: 'commentary',
-          text: `Gemini 正在处理中${modelNote}${toolPart}`,
-        },
-      });
-    }
-  }, FEISHU_PROGRESS_POLL_MS);
-  run.progressTimer.unref();
-}
-
-function buildNativeProgressText(inflight, prefs) {
-  const serverName = prefs.noMention || !prefs.server ? 'MCP' : prefs.server;
-  const tools = readRecentMcpTools(inflight.startedAtMs - 2000);
-  const titlePart = inflight.windowTitle ? ` · ${inflight.windowTitle}` : '';
-  const modelPart = inflight.modelLabel ? `（${inflight.modelLabel}）` : '';
-  const lines = [`本机 Gemini.app 正在生成回复${modelPart}${titlePart}`];
-  if (inflight.userPrompt) {
-    lines.push(`> ${compactOneLine(inflight.userPrompt, 120)}`);
-  }
-  if (inflight.hasPermissionPrompt) {
-    lines.push('⚠️ Gemini.app 正在等待本机工具授权确认');
-  } else if (tools.length > 0) {
-    lines.push(summarizeRecentTools(tools, serverName));
-  } else {
-    lines.push('正在思考或等待工具返回…');
-  }
-  return { text: lines.join('\n'), toolCount: tools.length };
-}
-
-function formatNativeReplyText(info, fallbackPrompt = '') {
-  const win = String(info.window_title || 'Gemini').trim();
-  const model = cleanModelDesc(info.model_desc);
-  const prompt = compactOneLine(info.last_user_text || fallbackPrompt, 120);
-  const reply = normalizeText(info.last_assistant_text || '');
-  const header = `**本机 Gemini.app 回复** · \`${win}\`${model ? `（${model}）` : ''}`;
-  const parts = [header];
-  if (prompt) parts.push(`> ${prompt}`);
-  parts.push('', reply);
-  return parts.join('\n');
-}
-
-async function pollNativeGeminiOnce() {
-  if (nativeWatchRunning || baselineSyncing) return;
-  const prefs = loadPrefs();
-  if (prefs.nativeSync === false) return;
-  if ((prefs.backend || 'auto').toLowerCase() === 'ego') return;
-  if (active) return;
-
-  nativeWatchRunning = true;
-  try {
-    const st = await runAxAsync(['status'], 8000);
-    if (!st || !st.ok || !st.ax_trusted || !st.app_found) {
-      consecutiveAxErrors++;
-      return;
-    }
-    consecutiveAxErrors = 0;
-
-    if (active || baselineSyncing) return;
-
-    const win = String(st.window_title || '').trim();
-    const modelLabel = cleanModelDesc(st.model_desc);
-    const isGenerating = Boolean(st.is_generating);
-    const assistCount = Number(st.assistant_count || 0);
-    const totalRows = Number(st.total_chat_rows || 0);
-    const prevWin = turnsStore.seenByWindow[win];
-    const prevWindowTitle = turnsStore.lastWindowTitle || '';
-
-    if (isGenerating) {
-      if (!nativeInFlight) {
-        let userPrompt = '';
-        try {
-          const insp = await runAxAsync(['inspect'], 10000);
-          if (insp?.ok) userPrompt = String(insp.last_user_text || '').trim();
-        } catch {}
-        if (active || baselineSyncing) return;
-        const turnId = `gdev-native-${Date.now()}-${randomBytes(3).toString('hex')}`;
-        nativeInFlight = {
-          turnId,
-          startedAtMs: Date.now(),
-          windowTitle: win,
-          modelLabel,
-          userPrompt,
-          hasPermissionPrompt: Boolean(st.has_permission_prompt),
-          seenGenerating: true,
-          progressSeq: 1,
-          lastToolCount: 0,
-          progressText: '',
-        };
-        const p = buildNativeProgressText(nativeInFlight, prefs);
-        nativeInFlight.progressText = p.text;
-        nativeInFlight.lastToolCount = p.toolCount;
-        nativeInFlight.progressId = `${turnId}:p1`;
-      } else {
-        nativeInFlight.windowTitle = win || nativeInFlight.windowTitle;
-        nativeInFlight.modelLabel = modelLabel || nativeInFlight.modelLabel;
-        const permChanged = Boolean(st.has_permission_prompt) !== Boolean(nativeInFlight.hasPermissionPrompt);
-        nativeInFlight.hasPermissionPrompt = Boolean(st.has_permission_prompt);
-        const p = buildNativeProgressText(nativeInFlight, prefs);
-        if (p.toolCount > nativeInFlight.lastToolCount || permChanged) {
-          nativeInFlight.progressSeq += 1;
-          nativeInFlight.lastToolCount = p.toolCount;
-          nativeInFlight.progressText = p.text;
-          nativeInFlight.progressId = `${nativeInFlight.turnId}:p${nativeInFlight.progressSeq}`;
-        }
-      }
-      return;
-    }
-
-    const hadInFlight = Boolean(nativeInFlight?.seenGenerating);
-    const sameKnownChatAdvanced = Boolean(
-      prevWin &&
-      (assistCount > (prevWin.assistantCount || 0) || totalRows > (prevWin.totalChatRows || 0))
-    );
-    const fastNewChatFinished = Boolean(!prevWin && prevWindowTitle === 'Gemini' && win && win !== 'Gemini' && assistCount >= 1);
-
-    if (!hadInFlight && !sameKnownChatAdvanced && !fastNewChatFinished) {
-      if (win && !prevWin) {
-        const insp = await runAxAsync(['inspect'], 10000);
-        if (insp?.ok && !active && !baselineSyncing && !insp.is_generating) {
-          recordWindowBaseline(insp);
-        }
-      } else if (win && prevWindowTitle !== win) {
-        turnsStore.lastWindowTitle = win;
-        saveTurnsStore();
-      }
-      return;
-    }
-
-    const insp = await runAxAsync(['inspect'], 12000);
-    if (!insp || !insp.ok || active || baselineSyncing) return;
-    if (insp.is_generating) return;
-
-    const replyText = normalizeText(insp.last_assistant_text || '');
-    const replyHash = sha256Short(replyText);
-    const currentWin = String(insp.window_title || win || 'Gemini').trim();
-    const knownForCurrent = turnsStore.seenByWindow[currentWin];
-
-    if (!replyText) {
-      if (hadInFlight && Date.now() - nativeInFlight.startedAtMs > 20_000) {
-        nativeInFlight = null;
-      }
-      return;
-    }
-    if (!insp.last_assistant_has_copy && hadInFlight && !nativeInFlight.waitedOneIdleTick) {
-      nativeInFlight.waitedOneIdleTick = true;
-      return;
-    }
-
-    const inflightSnapshot = nativeInFlight;
-    nativeInFlight = null;
-
-    const isDupOfFeishu = Boolean(
-      replyHash &&
-      turnsStore.lastFeishuReplyHash &&
-      replyHash === turnsStore.lastFeishuReplyHash &&
-      Date.now() - (turnsStore.lastFeishuCompletedAt || 0) < 120_000
-    );
-    const isDupOfWindow = Boolean(replyHash && knownForCurrent?.lastAssistantHash === replyHash);
-
-    recordWindowBaseline(insp);
-
-    if (isDupOfFeishu || isDupOfWindow) {
-      return;
-    }
-
-    const turnId = inflightSnapshot?.turnId || `gdev-native-${Date.now()}-${randomBytes(3).toString('hex')}`;
-    const formatted = formatNativeReplyText(insp, inflightSnapshot?.userPrompt || '');
-    appendCompletedTurn({
-      id: turnId,
-      status: 'completed',
-      completedAt: Math.floor(Date.now() / 1000),
-      items: [{ type: 'agentMessage', phase: 'final_answer', text: formatted }],
-      meta: { source: 'native', windowTitle: currentWin, assistantHash: replyHash },
-    });
-  } catch {
-    consecutiveAxErrors++;
-  } finally {
-    nativeWatchRunning = false;
-  }
-}
-
-let pollTimer = null;
-function scheduleNextNativePoll() {
-  const delay = active
-    ? IDLE_POLL_MS
-    : nativeInFlight
-      ? ACTIVE_NATIVE_POLL_MS
-      : consecutiveAxErrors >= 3
-        ? BACKOFF_POLL_MS
-        : IDLE_POLL_MS;
-  pollTimer = setTimeout(async () => {
-    await pollNativeGeminiOnce();
-    scheduleNextNativePoll();
-  }, delay);
-  pollTimer.unref();
 }
 
 function runGdevCommand(args, run) {
@@ -749,101 +606,743 @@ function runGdevCommand(args, run) {
   });
 }
 
+function preparePromptForApp(promptText, prefs, isFirstTurn) {
+  const trimmed = String(promptText || '').trim();
+  if (!isFirstTurn) return trimmed;
+  if (prefs.noMention || !prefs.server) return trimmed;
+  if (trimmed.includes('@') || trimmed.includes(prefs.server)) return trimmed;
+  return `请按需使用 ${prefs.server} 的工具处理以下请求：\n${trimmed}`;
+}
+
+async function safePeekTitle(targetTitle, restoreTitle, { approveMode = null } = {}) {
+  // Check that user does not have unsent text typed in Gemini.app before switching away
+  const curInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+  if (!curInsp || !curInsp.ok) return { ok: false, skipped: 'inspect_failed' };
+  const curClean = stripGeminiWindowTitle(curInsp.window_title);
+  if (curClean !== targetTitle) {
+    if ((curInsp.input_box?.current_value_len || 0) > 0) {
+      return { ok: false, skipped: 'user_typing' };
+    }
+    const sel = await runAxAsync(['select', '--match', targetTitle], { timeoutMs: 8000 });
+    if (!sel.ok) return { ok: false, skipped: sel.error || 'select_failed' };
+    await sleep(450);
+  }
+
+  let approved = null;
+  if (approveMode) {
+    const appRes = await runAxAsync(['approve', approveMode], { timeoutMs: 8000 });
+    if (appRes.ok) approved = appRes;
+    await sleep(300);
+  }
+
+  const targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+
+  if (restoreTitle && restoreTitle !== targetTitle) {
+    await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+  }
+  return { ok: Boolean(targetInsp?.ok), inspect: targetInsp, approved };
+}
+
+function emitProgressForRun(run, prefs, customText = null) {
+  const now = Date.now();
+  const serverName = prefs.noMention || !prefs.server ? 'MCP' : prefs.server;
+  const tools = readRecentMcpTools(run.startedAtMs - 1000);
+  const newCount = tools.length;
+
+  if (customText) {
+    run.lastProgressEmitMs = now;
+    emit(run.threadId, 'item/completed', {
+      turnId: run.id,
+      item: { type: 'agentMessage', phase: 'commentary', text: customText },
+    });
+    return;
+  }
+
+  if (newCount > (run.seenToolCount || 0) && inFlightRuns.size === 1) {
+    // Only attribute global MCP audit log counts directly when 1 Gemini run is in flight
+    for (let i = run.seenToolCount || 0; i < newCount; i++) {
+      emit(run.threadId, 'item/started', {
+        turnId: run.id,
+        item: { type: 'mcpToolCall', name: tools[i].tool },
+      });
+    }
+    run.seenToolCount = newCount;
+    run.lastProgressEmitMs = now;
+    const modelNote = run.modelLabel ? `（${run.modelLabel}）` : '';
+    const detailText = `正在等待 Gemini 回复${modelNote}… ${summarizeRecentTools(tools, serverName)}`;
+    if (run.detailTimer) clearTimeout(run.detailTimer);
+    run.detailTimer = setTimeout(() => {
+      if (inFlightRuns.get(run.threadId) !== run) return;
+      run.lastProgressEmitMs = Date.now();
+      emit(run.threadId, 'item/completed', {
+        turnId: run.id,
+        item: { type: 'agentMessage', phase: 'commentary', text: detailText },
+      });
+    }, 3600);
+    run.detailTimer.unref();
+    return;
+  }
+
+  if (now - (run.lastProgressEmitMs || 0) >= HEARTBEAT_PROGRESS_MS && now - run.startedAtMs >= 15_000) {
+    run.lastProgressEmitMs = now;
+    const modelNote = run.modelLabel ? `（${run.modelLabel}）` : '';
+    const titleNote = run.geminiTitle ? ` · ${run.geminiTitle}` : '';
+    const toolPart = (inFlightRuns.size === 1 && newCount > 0)
+      ? ` · ${summarizeRecentTools(tools, serverName)}`
+      : inFlightRuns.size > 1
+        ? ` · 当前共 ${inFlightRuns.size} 个 Gemini 任务并发运行中`
+        : ' · 模型正在思考或调用工具';
+    emit(run.threadId, 'item/completed', {
+      turnId: run.id,
+      item: {
+        type: 'agentMessage',
+        phase: 'commentary',
+        text: `Gemini 正在处理中${modelNote}${titleNote}${toolPart}`,
+      },
+    });
+  }
+}
+
+async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}) {
+  return await withUiLock(async () => {
+    const st = await runAxAsync(['status'], { timeoutMs: 8000 });
+    if (!st || !st.ok || !st.ax_trusted || !st.app_found) {
+      return { ok: false, fallbackEgo: (prefs.backend || 'auto').toLowerCase() === 'auto', error: st?.error || 'ax_unavailable' };
+    }
+
+    const topicMode = isTopicThread(run.threadId);
+    const existingBinding = topicMode ? store.bindings[run.threadId]?.geminiTitle : null;
+    const shouldCreateNew = forceNew || (topicMode && !existingBinding);
+    let targetTitle = shouldCreateNew ? '' : (existingBinding || stripGeminiWindowTitle(st.window_title));
+
+    let prevTopTitles = [];
+    let beforeAssistantCount = 0;
+    let beforeTotalRows = 0;
+    let beforeLastHash = '';
+    let modelLabel = cleanModelDesc(st.model_desc);
+
+    if (shouldCreateNew) {
+      const sbBefore = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+      if (sbBefore?.ok && Array.isArray(sbBefore.items)) {
+        // Resolve any earlier pendingTitle run BEFORE opening another new chat
+        const prevPending = findPendingTitleRun();
+        if (prevPending && prevPending !== run) {
+          const top0 = sbBefore.items[0]?.title;
+          if (top0 && !(prevPending.prevTopTitles || []).includes(top0)) {
+            prevPending.geminiTitle = top0;
+            prevPending.pendingTitle = false;
+            if (isTopicThread(prevPending.threadId)) {
+              bindTopicTitle(prevPending.threadId, top0);
+              emit(prevPending.threadId, 'gdev/titleBound', { geminiTitle: top0 });
+            }
+          }
+        }
+        prevTopTitles = sbBefore.items.slice(0, 8).map(i => i.title);
+      }
+      const nc = await runAxAsync(['new-chat'], { timeoutMs: 8000 });
+      if (!nc.ok) return { ok: false, error: `新建对话失败：${nc.error || 'unknown'}` };
+      modelLabel = cleanModelDesc(nc.model_desc) || modelLabel;
+      await sleep(300);
+    } else if (targetTitle) {
+      const curTitle = stripGeminiWindowTitle(st.window_title);
+      if (curTitle !== targetTitle) {
+        const sel = await runAxAsync(['select', '--match', targetTitle], { timeoutMs: 8000 });
+        if (!sel.ok) {
+          return { ok: false, error: `在 Gemini.app 侧边栏找不到已绑定对话「${targetTitle}」（可能已被删除或改名）。可发送 /gnew 重开，或 /resume <编号> 重新绑定。` };
+        }
+        await sleep(450);
+      }
+      const inspBefore = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+      if (inspBefore?.ok) {
+        beforeAssistantCount = Number(inspBefore.assistant_count || 0);
+        beforeTotalRows = Number(inspBefore.total_chat_rows || 0);
+        beforeLastHash = sha256Short(inspBefore.last_assistant_text || '');
+        modelLabel = cleanModelDesc(inspBefore.model_desc) || modelLabel;
+        recordTitleBaseline(targetTitle, inspBefore);
+      }
+    }
+
+    // Apply explicit model override if prefs.mode !== 'keep'
+    if (prefs.mode && prefs.mode !== 'keep') {
+      const mArgs = ['set-model', '--model', prefs.mode];
+      if (prefs.thinking && prefs.mode !== 'auto') mArgs.push('--thinking', prefs.thinking);
+      const sm = await runAxAsync(mArgs, { timeoutMs: 15000 });
+      if (sm.ok) modelLabel = cleanModelDesc(sm.model_desc) || modelLabel;
+    }
+
+    const isFirstTurn = shouldCreateNew || beforeAssistantCount === 0;
+    const finalPrompt = preparePromptForApp(promptText, prefs, isFirstTurn);
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: finalPrompt, timeoutMs: 12000 });
+    if (!sendRes.ok) {
+      return { ok: false, error: `发送消息到 Gemini.app 失败：${sendRes.error || 'unknown'}` };
+    }
+
+    // For brand-new chats, wait briefly (up to ~6s) for Gemini to assign the real conversation title
+    let resolvedTitle = targetTitle;
+    if (shouldCreateNew) {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await sleep(1000);
+        const stAfter = await runAxAsync(['status'], { timeoutMs: 6000 });
+        const winClean = stripGeminiWindowTitle(stAfter?.window_title);
+        if (winClean && !prevTopTitles.includes(winClean)) {
+          resolvedTitle = winClean;
+          break;
+        }
+        if (attempt >= 2) {
+          const sbAfter = await runAxAsync(['sidebar'], { timeoutMs: 6000 });
+          const topTitle = sbAfter?.items?.[0]?.title;
+          if (topTitle && !prevTopTitles.includes(topTitle)) {
+            resolvedTitle = topTitle;
+            break;
+          }
+        }
+      }
+    } else {
+      await sleep(700);
+    }
+
+    run.backend = 'app';
+    run.modelLabel = modelLabel;
+    run.beforeAssistantCount = beforeAssistantCount;
+    run.beforeTotalRows = beforeTotalRows;
+    run.beforeLastHash = beforeLastHash;
+    run.prevTopTitles = prevTopTitles;
+    run.geminiTitle = resolvedTitle || '';
+    run.pendingTitle = shouldCreateNew && !resolvedTitle;
+    run.sawGenerating = false;
+    run.lastCheckedAt = Date.now();
+    run.idleConfirmTicks = 0;
+
+    if (resolvedTitle) {
+      if (topicMode) {
+        bindTopicTitle(run.threadId, resolvedTitle);
+        emit(run.threadId, 'gdev/titleBound', { geminiTitle: resolvedTitle });
+      }
+      store.lastActiveTitle = resolvedTitle;
+      saveStore();
+    }
+
+    return { ok: true, resolvedTitle, modelLabel };
+  });
+}
+
+function findRunForTitle(cleanTitle) {
+  if (!cleanTitle) return null;
+  for (const run of inFlightRuns.values()) {
+    if (run.backend === 'app' && run.geminiTitle === cleanTitle) return run;
+  }
+  return null;
+}
+
+function findPendingTitleRun() {
+  for (const run of inFlightRuns.values()) {
+    if (run.backend === 'app' && run.pendingTitle) return run;
+  }
+  return null;
+}
+
+async function finishOrAdvanceRunWithInspect(run, insp, prefs) {
+  const cleanTitle = stripGeminiWindowTitle(insp.window_title) || run.geminiTitle;
+  if (cleanTitle && (!run.geminiTitle || run.pendingTitle)) {
+    run.geminiTitle = cleanTitle;
+    run.pendingTitle = false;
+    if (isTopicThread(run.threadId)) {
+      bindTopicTitle(run.threadId, cleanTitle);
+      emit(run.threadId, 'gdev/titleBound', { geminiTitle: cleanTitle });
+    }
+  }
+  if (insp.model_desc) run.modelLabel = cleanModelDesc(insp.model_desc);
+
+  if (insp.has_permission_prompt) {
+    if (prefs.yolo) {
+      const appRes = await runAxAsync(['approve', 'once'], { timeoutMs: 8000 });
+      if (appRes.ok) {
+        run.approvedCount = (run.approvedCount || 0) + 1;
+        emitProgressForRun(run, prefs, `已自动确认工具调用（第 ${run.approvedCount} 次）…`);
+      }
+      return false;
+    }
+    if (!run.notifiedAttention) {
+      run.notifiedAttention = true;
+      emitProgressForRun(run, prefs, '⚠️ Gemini.app 正在等待工具授权确认，回复「允许」/「始终允许」/「拒绝」即可处理。');
+    }
+    return false;
+  }
+  run.notifiedAttention = false;
+
+  if (insp.is_generating) {
+    run.sawGenerating = true;
+    run.idleConfirmTicks = 0;
+    emitProgressForRun(run, prefs);
+    return false;
+  }
+
+  const replyText = normalizeText(insp.last_assistant_text || '');
+  const replyHash = sha256Short(replyText);
+  const assistCount = Number(insp.assistant_count || 0);
+  const totalRows = Number(insp.total_chat_rows || 0);
+
+  const advanced = Boolean(
+    replyText && (
+      assistCount > run.beforeAssistantCount ||
+      totalRows > run.beforeTotalRows ||
+      (replyHash && replyHash !== run.beforeLastHash)
+    )
+  );
+
+  if (!advanced) {
+    // Still starting up before Gemini renders generating state or first token
+    emitProgressForRun(run, prefs);
+    return false;
+  }
+
+  if (!insp.last_assistant_has_copy && run.idleConfirmTicks < 1) {
+    run.idleConfirmTicks += 1;
+    return false;
+  }
+
+  if (cleanTitle) recordTitleBaseline(cleanTitle, insp);
+  completeFeishuRun(run, 'completed', replyText);
+  return true;
+}
+
+function markBgRunning(title, lastPeekAt = 0) {
+  if (!title) return;
+  const existing = bgRunningTitles.get(title);
+  if (existing) {
+    if (lastPeekAt) existing.lastPeekAt = lastPeekAt;
+  } else {
+    bgRunningTitles.set(title, { addedAt: Date.now(), lastPeekAt });
+  }
+}
+
+async function checkNativeCompletionForTitle(cleanTitle, insp, { userPromptFallback = '' } = {}) {
+  if (!cleanTitle || !insp?.ok) return;
+  const now = Date.now();
+  if (insp.is_generating) {
+    markBgRunning(cleanTitle, now);
+    return;
+  }
+  const replyText = normalizeText(insp.last_assistant_text || '');
+  const replyHash = sha256Short(replyText);
+  const prev = store.seenByTitle[cleanTitle];
+
+  if (!replyText || !insp.last_assistant_has_copy) {
+    // Keep tracking until reply finishes streaming & Copy button appears (expire after 12 min)
+    const entry = bgRunningTitles.get(cleanTitle);
+    if (!entry) {
+      markBgRunning(cleanTitle, now);
+    } else if (now - entry.addedAt > 12 * 60_000) {
+      bgRunningTitles.delete(cleanTitle);
+    } else {
+      entry.lastPeekAt = now;
+    }
+    return;
+  }
+
+  const isDupHash = Boolean(replyHash && (prev?.lastAssistantHash === replyHash || wasRecentlyDelivered(replyHash)));
+  recordTitleBaseline(cleanTitle, insp);
+  bgRunningTitles.delete(cleanTitle);
+  attentionAlerted.delete(cleanTitle);
+
+  if (isDupHash) return;
+
+  recordDeliveredHash(replyText);
+  saveStore();
+
+  const boundThreadId = findBoundThreadByTitle(cleanTitle);
+  enqueueNativeEvent({
+    id: `gdev-evt-${now}-${randomBytes(3).toString('hex')}`,
+    type: 'reply',
+    threadId: boundThreadId, // null -> bridge auto-creates new topic in Gemini 话题群!
+    geminiTitle: cleanTitle,
+    modelLabel: cleanModelDesc(insp.model_desc),
+    userPrompt: compactOneLine(insp.last_user_text || userPromptFallback, 120),
+    answer: replyText,
+    replyHash,
+    createdAt: now,
+  });
+}
+
+async function monitorTick() {
+  if (monitorRunning) return;
+  const prefs = loadPrefs();
+  if ((prefs.backend || 'auto').toLowerCase() === 'ego') return;
+  const hasAppRuns = [...inFlightRuns.values()].some(r => r.backend === 'app');
+  if (!hasAppRuns && prefs.nativeSync === false) return;
+
+  monitorRunning = true;
+  try {
+    await withUiLock(async () => {
+      const st = await runAxAsync(['status'], { timeoutMs: 8000 });
+      if (!st || !st.ok || !st.ax_trusted || !st.app_found) {
+        consecutiveAxErrors++;
+        return;
+      }
+      consecutiveAxErrors = 0;
+
+      const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+      const sidebarItems = sb?.ok && Array.isArray(sb.items) ? sb.items : [];
+      const activeTitle = stripGeminiWindowTitle(st.window_title);
+      const now = Date.now();
+
+      // 0. Resolve any pendingTitle Feishu run first
+      const pendingRun = findPendingTitleRun();
+      if (pendingRun) {
+        const candidateWin = activeTitle && !(pendingRun.prevTopTitles || []).includes(activeTitle) ? activeTitle : '';
+        const candidateTop = sidebarItems[0]?.title && !(pendingRun.prevTopTitles || []).includes(sidebarItems[0].title) ? sidebarItems[0].title : '';
+        const foundTitle = candidateWin || candidateTop;
+        if (foundTitle) {
+          pendingRun.geminiTitle = foundTitle;
+          pendingRun.pendingTitle = false;
+          if (isTopicThread(pendingRun.threadId)) {
+            bindTopicTitle(pendingRun.threadId, foundTitle);
+            emit(pendingRun.threadId, 'gdev/titleBound', { geminiTitle: foundTitle });
+          }
+        }
+      }
+
+      // 1. Inspect / handle active window first (zero window switch!)
+      const activeRun = findRunForTitle(activeTitle) || (
+        !activeTitle && pendingRun ? pendingRun : null
+      );
+
+      if (activeRun) {
+        if (st.has_permission_prompt || !st.is_generating) {
+          const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+          if (insp?.ok) await finishOrAdvanceRunWithInspect(activeRun, insp, prefs);
+        } else {
+          activeRun.sawGenerating = true;
+          emitProgressForRun(activeRun, prefs);
+        }
+      } else if (prefs.nativeSync !== false && activeTitle) {
+        // Active window is NOT owned by an active Feishu run -> watch for native Mac/Web turn!
+        const prev = store.seenByTitle[activeTitle];
+        const assistCount = Number(st.assistant_count || 0);
+        const totalRows = Number(st.total_chat_rows || 0);
+        if (st.is_generating) {
+          markBgRunning(activeTitle, now);
+          if (st.has_permission_prompt && (!attentionAlerted.has(activeTitle) || now - attentionAlerted.get(activeTitle) > 120_000)) {
+            attentionAlerted.set(activeTitle, now);
+            enqueueNativeEvent({
+              id: `gdev-attn-${Date.now()}-${randomBytes(3).toString('hex')}`,
+              type: 'attention',
+              threadId: findBoundThreadByTitle(activeTitle),
+              geminiTitle: activeTitle,
+              modelLabel: cleanModelDesc(st.model_desc),
+              userPrompt: '',
+              answer: '⚠️ Gemini.app 正在等待工具授权确认。直接在本话题回复「允许」「始终允许」或「拒绝」即可远程确认。',
+              createdAt: now,
+            });
+          }
+        } else {
+          const advanced = Boolean(
+            bgRunningTitles.has(activeTitle) ||
+            (prev && (assistCount > (prev.assistantCount || 0) || totalRows > (prev.totalChatRows || 0))) ||
+            (!prev && store.lastActiveTitle === '' && assistCount >= 1)
+          );
+          if (advanced) {
+            const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+            if (insp?.ok) await checkNativeCompletionForTitle(activeTitle, insp);
+          } else if (!prev) {
+            // Silently learn baseline for an untouched old chat the user just clicked
+            const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+            if (insp?.ok && !insp.is_generating) recordTitleBaseline(activeTitle, insp);
+          }
+        }
+      }
+
+      // 2. Check ALL OTHER sidebar items (background Feishu runs + background Web/App tasks!)
+      const knownSet = new Set(store.knownSidebarTitles);
+      const prevOrder = store.prevSidebarOrder || [];
+      const peekCandidates = [];
+
+      for (const item of sidebarItems.slice(0, 20)) {
+        const title = item.title;
+        if (!title || title === activeTitle) continue;
+
+        const bgRun = findRunForTitle(title);
+        if (bgRun) {
+          if (item.status === 'running') {
+            bgRun.sawGenerating = true;
+            emitProgressForRun(bgRun, prefs);
+          } else if (item.status === 'needs_attention') {
+            peekCandidates.push({ kind: 'feishu-attn', title, run: bgRun });
+          } else if (item.status === 'completed' || (bgRun.sawGenerating && item.status === 'idle') || now - (bgRun.lastCheckedAt || 0) >= 20_000) {
+            bgRun.lastCheckedAt = now;
+            peekCandidates.push({ kind: 'feishu-check', title, run: bgRun });
+          }
+          continue;
+        }
+
+        if (prefs.nativeSync === false) continue;
+
+        if (item.status === 'running') {
+          markBgRunning(title);
+          continue;
+        }
+        if (item.status === 'needs_attention') {
+          if (!attentionAlerted.has(title) || now - attentionAlerted.get(title) > 120_000) {
+            attentionAlerted.set(title, now);
+            enqueueNativeEvent({
+              id: `gdev-attn-${Date.now()}-${randomBytes(3).toString('hex')}`,
+              type: 'attention',
+              threadId: findBoundThreadByTitle(title),
+              geminiTitle: title,
+              modelLabel: '',
+              userPrompt: '',
+              answer: '⚠️ 后台任务正在等待工具授权确认。直接在本话题回复「允许」「始终允许」或「拒绝」即可远程确认。',
+              createdAt: now,
+            });
+          }
+          continue;
+        }
+
+        // Detect background Web/App task completion via 4 clean signals:
+        // (a) status === 'completed', (b) was running -> now idle (throttled 15s), (c) brand-new title appeared near top, (d) older title jumped to index 1
+        const prevIdx = prevOrder.indexOf(title);
+        const isBrandNewTop = !knownSet.has(title) && item.index <= 5 && knownSet.size > 0;
+        const jumpedToTop = item.index === 1 && prevIdx >= 1;
+        const bgEntry = bgRunningTitles.get(title);
+        const finishedFromBg = Boolean(bgEntry && item.status === 'idle' && now - (bgEntry.lastPeekAt || 0) >= 15_000);
+        const markedCompleted = item.status === 'completed';
+
+        if (markedCompleted || finishedFromBg || isBrandNewTop || jumpedToTop) {
+          peekCandidates.push({ kind: 'native-check', title });
+        }
+      }
+
+      // Limit background peeks to 2 per tick so UI stays ultra-snappy; safePeekTitle checks input_box empty so typing is never disturbed
+      if (peekCandidates.length > 0) {
+        for (const cand of peekCandidates.slice(0, 2)) {
+          if (cand.kind === 'feishu-attn') {
+            const approveMode = prefs.yolo ? 'once' : null;
+            const res = await safePeekTitle(cand.title, activeTitle, { approveMode });
+            if (res.ok && res.inspect) {
+              if (res.approved) {
+                cand.run.approvedCount = (cand.run.approvedCount || 0) + 1;
+                emitProgressForRun(cand.run, prefs, `后台任务已自动确认工具调用（第 ${cand.run.approvedCount} 次）…`);
+              } else {
+                await finishOrAdvanceRunWithInspect(cand.run, res.inspect, prefs);
+              }
+            }
+          } else if (cand.kind === 'feishu-check') {
+            const res = await safePeekTitle(cand.title, activeTitle);
+            if (res.ok && res.inspect) {
+              await finishOrAdvanceRunWithInspect(cand.run, res.inspect, prefs);
+            }
+          } else if (cand.kind === 'native-check') {
+            const res = await safePeekTitle(cand.title, activeTitle);
+            if (res.ok && res.inspect) {
+              await checkNativeCompletionForTitle(cand.title, res.inspect);
+            }
+          }
+        }
+      }
+
+      // 3. Enforce per-run timeouts independently
+      const timeoutMs = Math.max(60, Number(prefs.timeoutSec) || DEFAULT_TIMEOUT_SEC) * 1000;
+      for (const run of [...inFlightRuns.values()]) {
+        if (run.backend !== 'app') continue;
+        if (now - run.startedAtMs > timeoutMs) {
+          completeFeishuRun(
+            run,
+            'failed',
+            '',
+            `等待 Gemini 回复超时（>${Math.round(timeoutMs / 1000)}s，任务：${run.geminiTitle || '新对话'}）。云端若稍后完成仍会自动同步回复。`
+          );
+        }
+      }
+
+      // 4. Update sidebar baseline state
+      if (sidebarItems.length > 0) {
+        for (const it of sidebarItems) {
+          if (it.title && !knownSet.has(it.title)) {
+            knownSet.add(it.title);
+          }
+        }
+        store.knownSidebarTitles = [...knownSet].slice(-120);
+        store.prevSidebarOrder = sidebarItems.slice(0, 25).map(i => i.title);
+      }
+      if (activeTitle) store.lastActiveTitle = activeTitle;
+      saveStore();
+    });
+  } catch {
+    consecutiveAxErrors++;
+  } finally {
+    monitorRunning = false;
+  }
+}
+
+let monitorTimer = null;
+function scheduleNextMonitor() {
+  const busy = inFlightRuns.size > 0 || bgRunningTitles.size > 0;
+  const delay = busy
+    ? BUSY_MONITOR_MS
+    : consecutiveAxErrors >= 3
+      ? BACKOFF_MONITOR_MS
+      : IDLE_MONITOR_MS;
+  monitorTimer = setTimeout(async () => {
+    await monitorTick();
+    scheduleNextMonitor();
+  }, delay);
+  monitorTimer.unref();
+}
+
+async function seedInitialSidebarBaseline() {
+  await withUiLock(async () => {
+    const st = await runAxAsync(['status'], { timeoutMs: 8000 });
+    const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+    if (sb?.ok && Array.isArray(sb.items)) {
+      const known = new Set(store.knownSidebarTitles);
+      for (const it of sb.items) {
+        if (it.title) known.add(it.title);
+      }
+      store.knownSidebarTitles = [...known].slice(-120);
+      store.prevSidebarOrder = sb.items.slice(0, 25).map(i => i.title);
+    }
+    if (st?.ok && st.ax_trusted && st.app_found) {
+      const activeTitle = stripGeminiWindowTitle(st.window_title);
+      if (activeTitle) {
+        store.lastActiveTitle = activeTitle;
+        const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+        if (insp?.ok && !insp.is_generating) {
+          recordTitleBaseline(activeTitle, insp);
+        }
+      }
+    }
+    saveStore();
+  });
+}
+
 async function executeTurn(run, promptText) {
   const prefs = loadPrefs();
   const trimmed = promptText.trim();
+  const threadId = run.threadId;
+
+  // Quick approval shortcuts inside a topic (for waiting tool prompts!)
+  const approveMatch = trimmed.match(/^(?:\/approve(?:\s+(once|always|deny))?|允许一次|允许|始终允许|拒绝)$/i);
+  if (approveMatch) {
+    let mode = 'once';
+    if (/始终允许|always/i.test(trimmed)) mode = 'always';
+    else if (/拒绝|deny/i.test(trimmed)) mode = 'deny';
+    const boundTitle = isTopicThread(threadId) ? store.bindings[threadId]?.geminiTitle : null;
+    const res = await withUiLock(async () => {
+      const st = await runAxAsync(['status'], { timeoutMs: 6000 });
+      const activeTitle = stripGeminiWindowTitle(st?.window_title);
+      if (boundTitle && boundTitle !== activeTitle) {
+        return await safePeekTitle(boundTitle, activeTitle, { approveMode: mode });
+      }
+      const appRes = await runAxAsync(['approve', mode], { timeoutMs: 8000 });
+      return { ok: appRes.ok, approved: appRes };
+    });
+    if (res?.approved?.ok) {
+      if (boundTitle) attentionAlerted.delete(boundTitle);
+      return completeFeishuRun(run, 'completed', `✅ 已在原生 Gemini.app 执行授权操作（${mode}：${res.approved.clicked || 'ok'}）。`, null, { isSlashCommand: true });
+    }
+    return completeFeishuRun(run, 'completed', `未找到可点击的授权按钮（可能已过期或已处理：${res?.approved?.error || res?.skipped || 'none'}）。`, null, { isSlashCommand: true });
+  }
 
   if (trimmed === '/gstatus' || trimmed === '/ghelp') {
-    return finishTurn(run, 'completed', formatStatus(prefs), null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', await formatStatus(prefs, threadId), null, { isSlashCommand: true });
   }
   if (trimmed === '/gsessions' || trimmed === '/gls') {
-    const { backend, axStatus } = resolveLiveBackend(prefs);
+    const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
     if (backend === 'app' && axStatus?.ok) {
-      return finishTurn(run, 'completed', formatSidebarList(runAxSync(['sidebar'])), null, { isSlashCommand: true });
+      const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+      return completeFeishuRun(run, 'completed', formatSidebarList(sb, threadId), null, { isSlashCommand: true });
     }
     const st = loadGdevState();
-    return finishTurn(run, 'completed', `当前为 ego 浏览器模式，已保存对话：\n${JSON.stringify(st.urls || {}, null, 2)}`, null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `当前为 ego 浏览器模式，已保存对话：\n${JSON.stringify(st.urls || {}, null, 2)}`, null, { isSlashCommand: true });
   }
   if (trimmed === '/sync' || trimmed.startsWith('/sync ')) {
     const arg = trimmed.slice('/sync'.length).trim().toLowerCase();
     if (!arg) {
-      return finishTurn(run, 'completed', `本机 Gemini.app 对话自动同步：${prefs.nativeSync === false ? '关' : '开'}\n用法：/sync on | /sync off`, null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', `网页/App 任务自动分话题通知：${prefs.nativeSync === false ? '关' : '开'}\n用法：/sync on | /sync off`, null, { isSlashCommand: true });
     }
     if (['on', '1', 'true', '开', '开启'].includes(arg)) {
       prefs.nativeSync = true;
       savePrefs(prefs);
-      await refreshBaselineQuietly();
-      return finishTurn(run, 'completed', '✅ 已开启本机 Gemini.app 对话自动同步到本群。', null, { isSlashCommand: true });
+      await seedInitialSidebarBaseline();
+      return completeFeishuRun(run, 'completed', '✅ 已开启网页/App 新任务自动分话题通知。', null, { isSlashCommand: true });
     }
     if (['off', '0', 'false', '关', '关闭'].includes(arg)) {
       prefs.nativeSync = false;
-      nativeInFlight = null;
       savePrefs(prefs);
-      return finishTurn(run, 'completed', '已关闭本机 Gemini.app 对话自动同步（仅回复本群内发出的指令）。', null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', '已关闭网页/App 自动同步（仅回复飞书内主动发出的话题指令）。', null, { isSlashCommand: true });
     }
-    return finishTurn(run, 'completed', '用法：/sync on | /sync off', null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', '用法：/sync on | /sync off', null, { isSlashCommand: true });
   }
   if (trimmed === '/timeout' || trimmed.startsWith('/timeout ')) {
     const raw = trimmed.slice('/timeout'.length).trim();
     if (!raw) {
-      return finishTurn(run, 'completed', `当前单轮超时上限：${prefs.timeoutSec || DEFAULT_TIMEOUT_SEC}s\n用法：/timeout <秒>（范围 60–3600，例如 /timeout 600）`, null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', `当前单轮超时上限：${prefs.timeoutSec || DEFAULT_TIMEOUT_SEC}s\n用法：/timeout <秒>（范围 60–3600）`, null, { isSlashCommand: true });
     }
     const sec = Number(raw);
     if (!Number.isFinite(sec) || sec < 60 || sec > 3600) {
-      return finishTurn(run, 'completed', '超时范围需在 60 到 3600 秒之间，例如：/timeout 600', null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', '超时范围需在 60 到 3600 秒之间，例如：/timeout 600', null, { isSlashCommand: true });
     }
     prefs.timeoutSec = Math.round(sec);
     savePrefs(prefs);
-    return finishTurn(run, 'completed', `✅ 已将单轮超时上限设置为 ${prefs.timeoutSec}s。`, null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `✅ 已将单轮超时上限设置为 ${prefs.timeoutSec}s。`, null, { isSlashCommand: true });
   }
   if (trimmed === '/backend' || trimmed.startsWith('/backend ')) {
     const b = trimmed.slice('/backend'.length).trim().toLowerCase();
     if (!b) {
-      const { backend, axStatus } = resolveLiveBackend(prefs);
-      return finishTurn(run, 'completed', `当前配置后端：${prefs.backend || 'auto'}，实际生效：${backend}${axStatus?.ok ? `（${axStatus.window_title}）` : axStatus?.error ? `（ax: ${axStatus.error}）` : ''}\n用法：/backend auto | /backend app | /backend ego`, null, { isSlashCommand: true });
+      const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
+      return completeFeishuRun(run, 'completed', `当前配置后端：${prefs.backend || 'auto'}，实际生效：${backend}${axStatus?.ok ? `（${axStatus.window_title}）` : ''}\n用法：/backend auto | /backend app | /backend ego`, null, { isSlashCommand: true });
     }
     if (!['auto', 'app', 'ego'].includes(b)) {
-      return finishTurn(run, 'completed', '无效后端，可选：auto / app / ego', null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', '无效后端，可选：auto / app / ego', null, { isSlashCommand: true });
     }
     prefs.backend = b;
     savePrefs(prefs);
-    const { backend, axStatus } = resolveLiveBackend(prefs);
-    return finishTurn(run, 'completed', `已设置后端偏好为 ${b}（当前生效：${backend}${axStatus?.ok ? `，${axStatus.window_title}` : axStatus?.error ? `，提示：${axStatus.error}` : ''}）。`, null, { isSlashCommand: true });
+    const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
+    return completeFeishuRun(run, 'completed', `已设置后端偏好为 ${b}（当前生效：${backend}${axStatus?.ok ? `，${axStatus.window_title}` : ''}）。`, null, { isSlashCommand: true });
   }
   if (trimmed === '/url') {
-    const { backend, axStatus } = resolveLiveBackend(prefs);
+    const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
     if (backend === 'app' && axStatus?.ok) {
-      return finishTurn(run, 'completed', `当前原生 Gemini.app 对话：\n- 标题：${axStatus.window_title}\n- 模型：${cleanModelDesc(axStatus.model_desc) || '-'}\n- 行数：${axStatus.total_chat_rows}`, null, { isSlashCommand: true });
+      const boundTitle = isTopicThread(threadId) ? store.bindings[threadId]?.geminiTitle : null;
+      return completeFeishuRun(run, 'completed', `原生 Gemini.app 状态：\n- 本话题绑定：${boundTitle || '（未绑定）'}\n- 桌面窗口：${axStatus.window_title}\n- 模型：${cleanModelDesc(axStatus.model_desc) || '-'}`, null, { isSlashCommand: true });
     }
     const st = loadGdevState();
-    const url = st.urls?.[prefs.account] || `https://gemini.google.com/u/${prefs.account}/app（尚未创建）`;
-    return finishTurn(run, 'completed', `当前 /u/${prefs.account} 对话链接：\n${url}`, null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `当前 /u/${prefs.account} 对话链接：\n${st.urls?.[prefs.account] || '（尚未创建）'}`, null, { isSlashCommand: true });
   }
   if (trimmed === '/resume' || trimmed.startsWith('/resume ') || trimmed === '/open' || trimmed.startsWith('/open ')) {
     const raw = trimmed.replace(/^\/(resume|open)/, '').trim();
-    const { backend, axStatus } = resolveLiveBackend(prefs);
+    const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
     const isWebUrl = /^https?:\/\/gemini\.google\.com\//i.test(raw);
     if (!raw && backend === 'app' && axStatus?.ok) {
-      return finishTurn(run, 'completed', formatSidebarList(runAxSync(['sidebar'])), null, { isSlashCommand: true });
+      const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+      return completeFeishuRun(run, 'completed', formatSidebarList(sb, threadId), null, { isSlashCommand: true });
     }
     if (backend === 'app' && axStatus?.ok && raw && !isWebUrl) {
-      const sel = /^\d+$/.test(raw) ? runAxSync(['select', '--index', raw]) : runAxSync(['select', '--match', raw]);
-      if (!sel.ok) {
-        return finishTurn(run, 'completed', `未找到匹配的原生 Gemini.app 会话「${raw}」(${sel.error || 'not_found'})。\n\n${formatSidebarList(runAxSync(['sidebar']))}`, null, { isSlashCommand: true });
+      const selRes = await withUiLock(async () => {
+        const sel = /^\d+$/.test(raw)
+          ? await runAxAsync(['select', '--index', raw], { timeoutMs: 8000 })
+          : await runAxAsync(['select', '--match', raw], { timeoutMs: 8000 });
+        if (!sel.ok) return { ok: false, error: sel.error || 'not_found' };
+        await sleep(350);
+        const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+        const cleanTitle = stripGeminiWindowTitle(insp?.window_title || sel.window_title) || sel.matched_title || raw;
+        if (insp?.ok && !insp.is_generating) recordTitleBaseline(cleanTitle, insp);
+        return { ok: true, cleanTitle, modelDesc: cleanModelDesc(insp?.model_desc || sel.model_desc) };
+      });
+      if (!selRes.ok) {
+        const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+        return completeFeishuRun(run, 'completed', `未找到匹配的原生 Gemini.app 会话「${raw}」(${selRes.error})。\n\n${formatSidebarList(sb, threadId)}`, null, { isSlashCommand: true });
       }
-      const stNow = runAxSync(['status']);
-      await refreshBaselineQuietly();
-      return finishTurn(run, 'completed', `✅ 已切换到原生 Gemini.app 会话：${stNow.window_title || sel.window_title}\n当前模型：${cleanModelDesc(stNow.model_desc) || '-'}\n\n之后直接发消息就会在这条对话里继续聊。`, null, { isSlashCommand: true });
+      if (isTopicThread(threadId)) {
+        bindTopicTitle(threadId, selRes.cleanTitle);
+        emit(threadId, 'gdev/titleBound', { geminiTitle: selRes.cleanTitle });
+        return completeFeishuRun(run, 'completed', `✅ 本话题已绑定到原生 Gemini.app 对话：**${selRes.cleanTitle}**\n当前模型：${selRes.modelDesc || '-'}\n\n之后直接在本话题发消息即可续聊该对话（其他话题互不干扰）。`, null, { isSlashCommand: true });
+      }
+      return completeFeishuRun(run, 'completed', `✅ 已切换到原生 Gemini.app 对话：**${selRes.cleanTitle}**（模型：${selRes.modelDesc || '-'}）。`, null, { isSlashCommand: true });
     }
     const parsed = parseGeminiChatUrl(raw, prefs.account);
     if (!parsed) {
-      return finishTurn(
-        run,
-        'completed',
-        '请提供有效的会话编号/标题（原生 App 模式）或 Gemini 网页链接/ID（浏览器模式），例如：\n/resume 1\n/resume 认识 Gemini\n/resume https://gemini.google.com/u/1/app/<chat-id>',
-        null,
-        { isSlashCommand: true }
-      );
+      return completeFeishuRun(run, 'completed', '请提供有效的会话编号/标题（例如 `/resume 1` 或 `/resume 我的项目`）或 Gemini 网页链接。', null, { isSlashCommand: true });
     }
     prefs.account = parsed.account;
     savePrefs(prefs);
@@ -853,127 +1352,85 @@ async function executeTurn(run, promptText) {
     st.account = parsed.account;
     st.url = parsed.url;
     saveGdevState(st);
-    const accLabel = parsed.account === '1' ? 'Ultra (/u/1)' : parsed.account === '0' ? 'Pro (/u/0)' : `/u/${parsed.account}`;
-    return finishTurn(
-      run,
-      'completed',
-      `✅ 已接管该 Gemini 网页老对话（账号 ${accLabel}）：\n${parsed.url}\n\n之后直接发消息就会在这条老对话里继续聊。`,
-      null,
-      { isSlashCommand: true }
-    );
+    return completeFeishuRun(run, 'completed', `✅ 已接管网页对话（/u/${parsed.account}）：\n${parsed.url}`, null, { isSlashCommand: true });
   }
   if (trimmed === '/gnew') {
-    const { backend, axStatus } = resolveLiveBackend(prefs);
+    if (isTopicThread(threadId)) {
+      delete store.bindings[threadId];
+      saveStore();
+      return completeFeishuRun(run, 'completed', '✅ 已重置本话题绑定，下一条消息将在原生 Gemini.app 新开一条独立对话。', null, { isSlashCommand: true });
+    }
+    const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
     if (backend === 'app' && axStatus?.ok) {
-      const nc = runAxSync(['new-chat']);
+      const nc = await withUiLock(() => runAxAsync(['new-chat'], { timeoutMs: 8000 }));
       if (nc.ok) {
-        await refreshBaselineQuietly();
-        return finishTurn(run, 'completed', `✅ 已在原生 Gemini.app 新开对话（${nc.window_title}，当前模型：${cleanModelDesc(nc.model_desc) || '-'}）。`, null, { isSlashCommand: true });
+        return completeFeishuRun(run, 'completed', `✅ 已在原生 Gemini.app 新开对话（${nc.window_title}，当前模型：${cleanModelDesc(nc.model_desc) || '-'}）。`, null, { isSlashCommand: true });
       }
-      return finishTurn(run, 'completed', `原生 Gemini.app 新建对话失败：${nc.error || 'unknown'}`, null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', `新建对话失败：${nc.error || 'unknown'}`, null, { isSlashCommand: true });
     }
     const st = loadGdevState();
     if (st.urls) delete st.urls[prefs.account];
     if (st.account === prefs.account) st.url = null;
     saveGdevState(st);
-    return finishTurn(run, 'completed', `已重置 /u/${prefs.account} 对话，下一条消息将新开一条 Gemini 对话。`, null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `已重置 /u/${prefs.account} 对话。`, null, { isSlashCommand: true });
   }
   if (trimmed === '/u0' || trimmed === '/u1' || trimmed.startsWith('/u ')) {
     const nextAcc = trimmed === '/u0' ? '0' : trimmed === '/u1' ? '1' : trimmed.slice(3).trim();
-    if (!/^\d+$/.test(nextAcc)) {
-      return finishTurn(run, 'completed', '无效的账号编号，请发送 /u0 或 /u1。', null, { isSlashCommand: true });
-    }
+    if (!/^\d+$/.test(nextAcc)) return completeFeishuRun(run, 'completed', '无效账号编号，请发送 /u0 或 /u1。', null, { isSlashCommand: true });
     prefs.account = nextAcc;
     savePrefs(prefs);
-    const st = loadGdevState();
-    const label = nextAcc === '1' ? 'Ultra (/u/1)' : nextAcc === '0' ? 'Pro (/u/0)' : `/u/${nextAcc}`;
-    return finishTurn(
-      run,
-      'completed',
-      `已切换到 ${label}（${st.urls?.[nextAcc] ? '自动复用该账号最近对话' : '将开启新对话'}）。`,
-      null,
-      { isSlashCommand: true }
-    );
+    return completeFeishuRun(run, 'completed', `已切换浏览器槽位到 /u/${nextAcc}。`, null, { isSlashCommand: true });
   }
   if (trimmed.startsWith('/server')) {
     const val = trimmed.slice('/server'.length).trim();
     if (!val || val === 'off') {
       prefs.noMention = true;
-      delete prefs.autoPausedMention;
       savePrefs(prefs);
-      return finishTurn(run, 'completed', '已关闭 @MCP 自动附加（纯聊天模式）。', null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', '已关闭 @MCP 自动提示（纯聊天模式）。', null, { isSlashCommand: true });
     }
     prefs.server = val;
     prefs.noMention = false;
-    delete prefs.autoPausedMention;
     savePrefs(prefs);
-    return finishTurn(run, 'completed', `已开启 MCP：@${prefs.server}。`, null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `已开启 MCP：@${prefs.server}。`, null, { isSlashCommand: true });
   }
   if (trimmed === '/model' || trimmed.startsWith('/model ') || trimmed === '/mode' || trimmed.startsWith('/mode ')) {
     const arg = trimmed.replace(/^\/model|^\/mode/, '').trim();
     const parsed = parseModelCommand(arg, prefs.mode, prefs.thinking || '');
     if (parsed.showOnly) {
-      const thinkLabel = prefs.thinking ? ({ low: '低 (low)', medium: '中 (medium)', high: '高 (high)' }[prefs.thinking] || prefs.thinking) : '默认';
-      return finishTurn(
-        run,
-        'completed',
-        [
-          `当前模型：${prefs.mode}，思考等级：${thinkLabel}，MCP：${prefs.noMention || !prefs.server ? '关闭' : '@' + prefs.server}`,
-          `用法：`,
-          `- /model auto（自动模式）`,
-          `- /model helium（日常帮助）`,
-          `- /model neon [low|medium|high]（更深入的分析，支持思考等级 低/中/高）`,
-          `- /model carbon [low|medium|high]（代码与复杂工作，Ultra 可选）`,
-          `- /model low / medium / high（仅改当前模型的思考等级）`,
-          `- /model keep（保持当前选择不变）`,
-        ].join('\n'),
-        null,
-        { isSlashCommand: true }
-      );
+      const thinkLabel = prefs.thinking ? ({ low: '低', medium: '中', high: '高' }[prefs.thinking] || prefs.thinking) : '默认';
+      return completeFeishuRun(run, 'completed', `当前模型配置：${prefs.mode} / ${thinkLabel}\n用法：/model auto | /model helium | /model neon [low|medium|high] | /model carbon [low|medium|high] | /model keep`, null, { isSlashCommand: true });
     }
-    if (parsed.error) {
-      return finishTurn(run, 'completed', parsed.error, null, { isSlashCommand: true });
-    }
-    const { backend: liveBackend, axStatus: liveAx } = resolveLiveBackend(prefs);
+    if (parsed.error) return completeFeishuRun(run, 'completed', parsed.error, null, { isSlashCommand: true });
+    const { backend: liveBackend, axStatus: liveAx } = await resolveLiveBackendAsync(prefs);
     if (liveBackend === 'app' && liveAx?.ok && (parsed.mode !== 'keep' || parsed.thinking)) {
       const mArgs = ['set-model'];
       if (parsed.mode && parsed.mode !== 'keep') mArgs.push('--model', parsed.mode);
       if (parsed.thinking && parsed.mode !== 'auto') mArgs.push('--thinking', parsed.thinking);
-      const sm = runAxSync(mArgs, 15000);
+      const sm = await withUiLock(() => runAxAsync(mArgs, { timeoutMs: 15000 }));
       if (sm.ok) {
         prefs.mode = 'keep';
         prefs.thinking = '';
         savePrefs(prefs);
-        return finishTurn(run, 'completed', `✅ 原生 Gemini.app 已切换模型：${cleanModelDesc(sm.model_desc) || '-'}`, null, { isSlashCommand: true });
+        return completeFeishuRun(run, 'completed', `✅ 原生 Gemini.app 已切换模型：${cleanModelDesc(sm.model_desc) || '-'}`, null, { isSlashCommand: true });
       }
-      return finishTurn(run, 'completed', `原生 Gemini.app 切换模型失败：${sm.error || 'unknown'}`, null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', `切换模型失败：${sm.error || 'unknown'}`, null, { isSlashCommand: true });
     }
     prefs.mode = parsed.mode;
     prefs.thinking = parsed.thinking;
-    if (prefs.autoPausedMention) {
-      prefs.noMention = false;
-      delete prefs.autoPausedMention;
-    }
     savePrefs(prefs);
-    const thinkLabel = prefs.thinking ? ({ low: '低 (low)', medium: '中 (medium)', high: '高 (high)' }[prefs.thinking] || prefs.thinking) : '默认';
-    const notes = [`已切换模型：${prefs.mode}，思考等级：${thinkLabel}。`];
-    if (parsed.thinkingOnly && prefs.mode === 'auto') {
-      notes.push('提示：当前处于 auto 模式，Gemini 网页端不显示手动思考等级；如需指定请发 /model neon medium 或 /model carbon high。');
-    }
-    return finishTurn(run, 'completed', notes.join('\n'), null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `已切换模型：${prefs.mode}${prefs.thinking ? ' / ' + prefs.thinking : ''}。`, null, { isSlashCommand: true });
   }
   if (trimmed === '/yolo') {
     prefs.yolo = !prefs.yolo;
     savePrefs(prefs);
-    return finishTurn(run, 'completed', `自动确认工具调用（yolo）：${prefs.yolo ? '开' : '关'}。`, null, { isSlashCommand: true });
+    return completeFeishuRun(run, 'completed', `自动确认工具调用（yolo）：${prefs.yolo ? '开' : '关'}。`, null, { isSlashCommand: true });
   }
   if (trimmed === '/close') {
     try {
       const res = await runGdevCommand(['--close'], run);
-      if (run.interrupted) return finishTurn(run, 'interrupted', '', null, { isSlashCommand: true });
-      return finishTurn(run, 'completed', (res.stdout || res.stderr || '已清理后台浏览器会话。').trim(), null, { isSlashCommand: true });
+      return completeFeishuRun(run, 'completed', (res.stdout || res.stderr || '已清理后台浏览器会话。').trim(), null, { isSlashCommand: true });
     } catch (err) {
-      return finishTurn(run, 'failed', '', err.message, { isSlashCommand: true });
+      return completeFeishuRun(run, 'failed', '', err.message, { isSlashCommand: true });
     }
   }
 
@@ -984,18 +1441,32 @@ async function executeTurn(run, promptText) {
     actualPrompt = actualPrompt.slice(6).trim();
   }
 
-  nativeInFlight = null;
-
-  let initialModelLabel = '';
+  // Primary path: native Gemini.app concurrent submission + non-blocking monitor!
   if ((prefs.backend || 'auto').toLowerCase() !== 'ego') {
-    const stQuick = await runAxAsync(['status'], 4000);
-    if (stQuick?.ok && stQuick.model_desc) {
-      initialModelLabel = cleanModelDesc(stQuick.model_desc);
+    const sub = await submitAppPrompt(run, actualPrompt, prefs, { forceNew });
+    if (run.interrupted) {
+      return completeFeishuRun(run, 'interrupted', '');
+    }
+    if (sub.ok) {
+      const titleInfo = sub.resolvedTitle ? `「${sub.resolvedTitle}」` : '新对话';
+      const modelInfo = sub.modelLabel ? `（${sub.modelLabel}）` : '';
+      emitProgressForRun(run, prefs, `已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`);
+      // Kick monitor faster if idle timer was sleeping
+      if (monitorTimer) {
+        clearTimeout(monitorTimer);
+        scheduleNextMonitor();
+      }
+      return; // Completion will be driven asynchronously by monitorTick()!
+    }
+    if (!sub.fallbackEgo) {
+      return completeFeishuRun(run, 'failed', '', sub.error || '提交到原生 Gemini.app 失败');
     }
   }
 
+  // Fallback path: ego-browser subprocess via gdev.mjs
+  run.backend = 'ego';
   const timeoutSec = Math.max(60, Number(prefs.timeoutSec) || DEFAULT_TIMEOUT_SEC);
-  const args = ['--backend', String(prefs.backend || 'auto'), '-u', String(prefs.account), '--model', String(prefs.mode), '-t', String(timeoutSec)];
+  const args = ['--backend', 'ego', '-u', String(prefs.account), '--model', String(prefs.mode), '-t', String(timeoutSec)];
   if (prefs.thinking) args.push('--thinking', String(prefs.thinking));
   if (forceNew) args.push('-n');
   if (prefs.noMention || !prefs.server) args.push('--no-mention');
@@ -1003,37 +1474,32 @@ async function executeTurn(run, promptText) {
   if (prefs.yolo) args.push('-y');
   args.push('-p', actualPrompt);
 
-  startFeishuProgressWatcher(run, prefs, initialModelLabel);
-
   try {
     const res = await runGdevCommand(args, run);
-    if (run.interrupted) {
-      return finishTurn(run, 'interrupted', '');
-    }
+    if (run.interrupted) return completeFeishuRun(run, 'interrupted', '');
     const outText = res.stdout.trim();
     const errText = res.stderr.trim();
-    if (res.code === 0 && outText) {
-      return finishTurn(run, 'completed', outText);
-    }
-    const errMsg = errText || outText || `gdev 退出异常 (code=${res.code}, signal=${res.signal})`;
-    return finishTurn(run, 'failed', '', errMsg.slice(-1200));
+    if (res.code === 0 && outText) return completeFeishuRun(run, 'completed', outText);
+    return completeFeishuRun(run, 'failed', '', (errText || outText || `gdev 退出异常 (code=${res.code})`).slice(-1200));
   } catch (err) {
-    if (run.interrupted) return finishTurn(run, 'interrupted', '');
-    return finishTurn(run, 'failed', '', err.message || String(err));
+    if (run.interrupted) return completeFeishuRun(run, 'interrupted', '');
+    return completeFeishuRun(run, 'failed', '', err.message || String(err));
   }
 }
 
-function listTurnsResponse(params = {}) {
+function listTurnsResponse(threadId, params = {}) {
   const limit = Math.max(1, Math.min(Number(params.limit) || 10, 50));
   const offset = Math.max(0, Number(params.cursor) || 0);
   const itemsView = params.itemsView === 'notLoaded' ? 'notLoaded' : 'full';
 
   const newestFirst = [];
-  if (active) {
-    newestFirst.push({ id: active.id, status: 'inProgress', completedAt: null, items: [] });
+  const activeRun = inFlightRuns.get(threadId);
+  if (activeRun) {
+    newestFirst.push({ id: activeRun.id, status: 'inProgress', completedAt: null, items: [] });
   }
-  for (let i = turnsStore.turns.length - 1; i >= 0; i--) {
-    const t = turnsStore.turns[i];
+  const saved = store.turnsByThread[threadId] || [];
+  for (let i = saved.length - 1; i >= 0; i--) {
+    const t = saved[i];
     newestFirst.push({
       id: t.id,
       status: t.status || 'completed',
@@ -1042,23 +1508,9 @@ function listTurnsResponse(params = {}) {
       ...(t.error ? { error: t.error } : {}),
     });
   }
-
   const page = newestFirst.slice(offset, offset + limit);
   const nextCursor = offset + limit < newestFirst.length ? String(offset + limit) : null;
-
-  const progress = (!active && nativeInFlight && nativeInFlight.progressId && nativeInFlight.progressText)
-    ? {
-        id: nativeInFlight.progressId,
-        turnId: nativeInFlight.turnId,
-        text: nativeInFlight.progressText,
-      }
-    : undefined;
-
-  return {
-    data: page,
-    nextCursor,
-    ...(progress ? { progress } : {}),
-  };
+  return { data: page, nextCursor };
 }
 
 function handlePeer(peer) {
@@ -1095,56 +1547,90 @@ function handlePeer(peer) {
       return send({
         id: m.id,
         result: {
-          serverInfo: { name: 'agent_feishu_gdev', version: '1.2.0' },
-          capabilities: {},
+          serverInfo: { name: 'agent_feishu_gdev', version: '2.0.0' },
+          capabilities: { concurrentTopics: true },
         },
       });
     }
     if (m.method === 'initialized') return;
 
     const threadId = m.params?.threadId;
-    if (threadId !== gdevThreadId || !allowedMethods.has(m.method)) {
-      return reject(m.id, '此本机 Gemini 中继仅允许操作已绑定的 Gemini 会话');
+    if (!ownsThreadId(threadId) || !allowedMethods.has(m.method)) {
+      return reject(m.id, '此本机 Gemini 中继仅允许操作已绑定的 Gemini 会话或话题');
     }
 
     const reply = result => send({ id: m.id, result });
     try {
+      if (m.method === 'gdev/events/poll') {
+        return reply({ events: store.pendingEvents });
+      }
+      if (m.method === 'gdev/events/ack') {
+        const ackSet = new Set(Array.isArray(m.params?.eventIds) ? m.params.eventIds : []);
+        if (ackSet.size > 0) {
+          store.pendingEvents = store.pendingEvents.filter(e => !ackSet.has(e.id));
+          saveStore();
+        }
+        return reply({ remaining: store.pendingEvents.length });
+      }
+      if (m.method === 'gdev/bindTopic') {
+        const title = String(m.params?.geminiTitle || '').trim();
+        if (title && isTopicThread(threadId)) {
+          bindTopicTitle(threadId, title);
+        }
+        return reply({ ok: true, threadId, geminiTitle: title });
+      }
+      if (m.method === 'gdev/unbindTopic') {
+        if (store.bindings[threadId]) {
+          delete store.bindings[threadId];
+          saveStore();
+        }
+        return reply({ ok: true });
+      }
       if (m.method === 'thread/read' || m.method === 'thread/resume') {
-        const busy = Boolean(active) || Boolean(nativeInFlight);
+        const busy = inFlightRuns.has(threadId);
         return reply({
-          thread: { id: gdevThreadId, cwd, status: { type: busy ? 'active' : 'idle' } },
+          thread: { id: threadId, cwd, status: { type: busy ? 'active' : 'idle' } },
         });
       }
       if (m.method === 'thread/turns/list') {
-        return reply(listTurnsResponse(m.params || {}));
+        return reply(listTurnsResponse(threadId, m.params || {}));
       }
       if (m.method === 'turn/steer') {
-        return send({ id: m.id, error: { code: -32000, message: 'Gemini 对话正在回复中，请等本轮完成后再发下一条，或发送“停止”取消当前等待。' } });
+        return send({ id: m.id, error: { code: -32000, message: '本话题的 Gemini 任务正在回复中，请等本轮完成、发「停止」中断，或新开一个话题并发执行其他任务。' } });
       }
       if (m.method === 'turn/interrupt') {
-        if (!active || (m.params?.turnId && active.id !== m.params.turnId)) {
-          return send({ id: m.id, error: { code: -32000, message: '当前没有正在执行的 Gemini 轮次' } });
+        const run = inFlightRuns.get(threadId);
+        if (!run || (m.params?.turnId && run.id !== m.params.turnId)) {
+          return send({ id: m.id, error: { code: -32000, message: '本话题当前没有正在执行的 Gemini 轮次' } });
         }
-        active.interrupted = true;
-        try { active.child?.kill('SIGTERM'); } catch {}
+        run.interrupted = true;
+        try { run.child?.kill('SIGTERM'); } catch {}
         reply({});
-        setTimeout(() => {
-          if (active && active.interrupted) finishTurn(active, 'interrupted', '');
-        }, 1500).unref();
+        completeFeishuRun(run, 'interrupted', '');
         return;
       }
       if (m.method === 'turn/start') {
-        if (active) {
-          return send({ id: m.id, error: { code: -32000, message: '已有一条 Gemini 指令正在执行，请稍候或发送“停止”。' } });
+        if (inFlightRuns.has(threadId)) {
+          return send({ id: m.id, error: { code: -32000, message: '本话题已有一条 Gemini 指令正在执行，请稍候、发「停止」，或新开另一个话题并发提问。' } });
         }
         const promptText = extractInputText(m.params?.input);
         if (!promptText) {
           return send({ id: m.id, error: { code: -32000, message: '指令内容不能为空' } });
         }
-        const run = { id: randomUUID(), prompt: promptText, interrupted: false, child: null, progressTimer: null, detailTimer: null };
-        active = run;
+        const run = {
+          id: randomUUID(),
+          threadId,
+          prompt: promptText,
+          startedAtMs: Date.now(),
+          interrupted: false,
+          child: null,
+          detailTimer: null,
+          backend: 'app',
+          geminiTitle: '',
+        };
+        inFlightRuns.set(threadId, run);
         reply({ turn: { id: run.id, status: 'inProgress' } });
-        emit('turn/started', { turn: { id: run.id, status: 'inProgress' } });
+        emit(threadId, 'turn/started', { turn: { id: run.id, status: 'inProgress' } });
         void executeTurn(run, promptText);
         return;
       }
@@ -1154,32 +1640,22 @@ function handlePeer(peer) {
   });
 }
 
-if (!turnsStore.turns.length) {
-  turnsStore.turns.push({
-    id: 'gdev-anchor-init',
-    status: 'completed',
-    completedAt: Math.floor(Date.now() / 1000),
-    items: [],
-    meta: { source: 'anchor' },
-  });
-  saveTurnsStore();
-}
-
 const server = net.createServer(handlePeer);
 server.listen(socketPath, () => {
   fs.chmodSync(socketPath, 0o600);
   fs.writeFileSync(tempEndpoint, socketPath + '\n', { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tempEndpoint, endpointFile);
-  void refreshBaselineQuietly().finally(() => {
-    scheduleNextNativePoll();
+  void seedInitialSidebarBaseline().finally(() => {
+    scheduleNextMonitor();
   });
 });
 
 function stop() {
-  if (pollTimer) clearTimeout(pollTimer);
-  if (active?.progressTimer) clearInterval(active.progressTimer);
-  if (active?.detailTimer) clearTimeout(active.detailTimer);
-  try { active?.child?.kill('SIGTERM'); } catch {}
+  if (monitorTimer) clearTimeout(monitorTimer);
+  for (const run of inFlightRuns.values()) {
+    if (run.detailTimer) clearTimeout(run.detailTimer);
+    try { run.child?.kill('SIGTERM'); } catch {}
+  }
   server.close();
   try { fs.unlinkSync(socketPath); } catch {}
   setTimeout(() => process.exit(0), 200).unref();

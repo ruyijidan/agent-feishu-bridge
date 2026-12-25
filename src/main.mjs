@@ -73,7 +73,7 @@ try {
     const routePath = path.join(stateDir, remoteRoute.routeFile);
     if (!fs.existsSync(routePath)) continue;
     const route = JSON.parse(fs.readFileSync(routePath, 'utf8'));
-    codex = new ThreadRouter(codex, { routeName: remoteRoute.routeName, threadId: route.threadId, threadIds: route.threadIds, routeFile: routePath, cwd: workspace,
+    codex = new ThreadRouter(codex, { routeName: remoteRoute.routeName, threadId: route.threadId, threadIds: route.threadIds, threadPrefix: route.threadPrefix, routeFile: routePath, cwd: workspace,
       endpointFile: path.join(stateDir, remoteRoute.endpointFile) });
   }
   status.codex = 'connected'; writeStatus();

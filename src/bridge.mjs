@@ -350,9 +350,139 @@ export class Bridge {
           this.log('native_reply_sync_error', { sessionId, error: this.safe(error.message) });
         }
       }
+      await this.pollGdevTopicEvents();
     } finally {
       this.pollingNativeReplies = false;
     }
+  }
+
+  findSessionByThreadId(threadId) {
+    if (!threadId) return null;
+    for (const [chat, sessions] of Object.entries(this.sessions || {})) {
+      for (const session of Object.values(sessions || {})) {
+        if (session?.threadId === threadId) return { chat, session };
+      }
+    }
+    return null;
+  }
+
+  async pollGdevTopicEvents() {
+    if (this.pollingGdevEvents) return;
+    const gdevTopicGroups = Object.entries(this.groupBindings || {})
+      .filter(([, binding]) => binding?.mode === 'topic' && typeof binding.defaultThreadPrefix === 'string' && binding.defaultThreadPrefix);
+    if (!gdevTopicGroups.length) return;
+    this.pollingGdevEvents = true;
+    try {
+      for (const [groupChat, binding] of gdevTopicGroups) {
+        const prefix = binding.defaultThreadPrefix;
+        if (!this.codex.isRoutedThread?.(`${prefix}control`)) continue;
+        let polled;
+        try {
+          polled = await this.codex.call('gdev/events/poll', { threadId: `${prefix}control` }, 8000);
+        } catch (error) {
+          this.log('gdev_events_poll_error', this.safe(error.message));
+          continue;
+        }
+        const events = Array.isArray(polled?.events) ? polled.events : [];
+        if (!events.length) continue;
+        const ackIds = [];
+        binding.topics ||= {};
+        for (const ev of events) {
+          if (!ev?.id) continue;
+          try {
+            await this.deliverGdevTopicEvent(groupChat, binding, ev);
+            ackIds.push(ev.id);
+          } catch (error) {
+            this.log('gdev_event_deliver_error', { id: ev.id, error: this.safe(error.message) });
+          }
+        }
+        if (ackIds.length) {
+          await this.codex.call('gdev/events/ack', { threadId: `${prefix}control`, eventIds: ackIds }, 8000).catch(() => {});
+        }
+      }
+    } finally {
+      this.pollingGdevEvents = false;
+    }
+  }
+
+  async deliverGdevTopicEvent(groupChat, binding, ev) {
+    const prefix = binding.defaultThreadPrefix;
+    const title = String(ev.geminiTitle || 'Gemini 对话').trim().slice(0, 60);
+    const bodyText = this.safe(ev.answer || '').trim() || '任务已完成。';
+    const cardStatus = ev.type === 'attention' ? 'attention' : 'completed';
+    const modelNote = ev.modelLabel ? `模型：${ev.modelLabel}` : '';
+    const promptPreview = this.safe(ev.userPrompt || '');
+    binding.topics ||= {};
+
+    let matchedRootId = null;
+    let matchedSession = null;
+    for (const [rootId, ref] of Object.entries(binding.topics)) {
+      const s = this.sessions[ref.sourceChat]?.[ref.sessionId];
+      if (!s) continue;
+      if (ev.threadId && s.threadId === ev.threadId) {
+        matchedRootId = rootId;
+        matchedSession = s;
+        break;
+      }
+      if (!matchedRootId && (ref.geminiTitle === title || s.name === title)) {
+        matchedRootId = rootId;
+        matchedSession = s;
+      }
+    }
+
+    if (matchedRootId && matchedSession) {
+      const opts = { replyTo: matchedRootId, replyInThread: true };
+      const label = matchedSession.name || title;
+      if (this.sendCardRaw) {
+        const { card, truncated } = buildTaskCard({
+          label,
+          sessionId: matchedSession.id,
+          status: cardStatus,
+          body: bodyText,
+          promptPreview,
+          note: modelNote ? `${modelNote} · 直接在本话题回复即可续聊` : '直接在本话题回复即可续聊',
+        });
+        await this.sendCard(groupChat, card, `gdev-evt:${ev.id}`, matchedSession.id, opts);
+        if (truncated) {
+          await this.send(groupChat, `【${label} · ${matchedSession.id}】（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, matchedSession.id, opts);
+        }
+      } else {
+        await this.send(groupChat, `【${label} · ${matchedSession.id}】\n${bodyText}`, `gdev-evt:${ev.id}`, matchedSession.id, opts);
+      }
+      this.log('gdev_topic_event_delivered', { chat: groupChat, rootId: matchedRootId, sessionId: matchedSession.id, eventId: ev.id, createdTopic: false });
+      return;
+    }
+
+    const session = this.createUniqueSession(groupChat, title, { select: false });
+    let newRootId = null;
+    let truncated = false;
+    if (this.sendCardRaw) {
+      const built = buildTaskCard({
+        label: title,
+        sessionId: session.id,
+        status: cardStatus,
+        body: bodyText,
+        promptPreview,
+        note: modelNote ? `${modelNote} · 来自网页/App，已自动建独立话题，点进本话题回复即可续聊` : '来自网页/App，已自动建独立话题，点进本话题回复即可续聊',
+      });
+      truncated = built.truncated;
+      newRootId = await this.sendCard(groupChat, built.card, `gdev-evt:${ev.id}`, session.id, null);
+    } else {
+      const ids = await this.send(groupChat, `【${title} · ${session.id}】\n${bodyText}`, `gdev-evt:${ev.id}`, session.id, null);
+      newRootId = Array.isArray(ids) ? ids[0] : null;
+    }
+
+    if (newRootId) {
+      const newThreadId = `${prefix}${newRootId}`;
+      session.threadId = newThreadId;
+      binding.topics[newRootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title };
+      this.save();
+      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, geminiTitle: title }, 8000).catch(() => {});
+      if (truncated) {
+        await this.send(groupChat, `【${title} · ${session.id}】（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, session.id, { replyTo: newRootId, replyInThread: true });
+      }
+    }
+    this.log('gdev_topic_event_delivered', { chat: groupChat, rootId: newRootId, sessionId: session.id, eventId: ev.id, createdTopic: true });
   }
 
   async syncNativeReplies(chat, session, checkpoint) {
@@ -602,14 +732,18 @@ export class Bridge {
     } catch (error) { delete sessions[id]; this.runtime.delete(key); throw error; }
   }
 
-  bindGroup({ chatId, mode = 'dedicated', sessionId, sourceChat } = {}) {
+  bindGroup({ chatId, mode = 'dedicated', sessionId, sourceChat, defaultThreadPrefix = '' } = {}) {
     if (typeof chatId !== 'string' || !chatId.trim()) throw new Error('无效群 chatId');
     const ownerChat = sourceChat || this.state.owner?.chatId;
     if (mode === 'topic') {
       const prev = this.groupBindings[chatId]?.mode === 'topic' ? (this.groupBindings[chatId].topics || {}) : {};
-      this.groupBindings[chatId] = { mode: 'topic', autoReply: true, topics: prev };
+      const nextBinding = { mode: 'topic', autoReply: true, topics: prev };
+      if (typeof defaultThreadPrefix === 'string' && defaultThreadPrefix.trim()) {
+        nextBinding.defaultThreadPrefix = defaultThreadPrefix.trim();
+      }
+      this.groupBindings[chatId] = nextBinding;
       this.save();
-      return { chatId, mode: 'topic' };
+      return { chatId, mode: 'topic', ...(nextBinding.defaultThreadPrefix ? { defaultThreadPrefix: nextBinding.defaultThreadPrefix } : {}) };
     }
     if (!ownerChat || !sessionId || !this.sessions[ownerChat]?.[sessionId]) {
       throw new Error('找不到要绑定的会话');
@@ -702,12 +836,17 @@ export class Bridge {
     // Group binding management commands (Scheme 1 Topic Group & Scheme 2 Dedicated Project Group)
     if (isGroup) {
       let gMatch;
-      if (/^(?:\/topic|开启话题模式)$/i.test(text)) {
+      if (/^(?:\/topic(?:\s+gemini)?|开启\s*gemini\s*话题模式|开启话题模式)$/i.test(text)) {
+        const isGeminiTopic = /gemini/i.test(text);
         const existingTopics = groupBinding?.mode === 'topic' ? (groupBinding.topics || {}) : {};
-        this.groupBindings[chat] = { mode: 'topic', autoReply: true, topics: existingTopics };
+        const nextBinding = { mode: 'topic', autoReply: true, topics: existingTopics };
+        if (isGeminiTopic) nextBinding.defaultThreadPrefix = process.env.GDEV_THREAD_PREFIX || 'gdev:';
+        this.groupBindings[chat] = nextBinding;
         this.save();
         const rOpts = { replyTo: m.root_id || m.message_id, replyInThread: true };
-        return this.send(chat, '✅ 本群已开启「话题群模式」（一话题一任务，仅 Owner 免 @）。\n• 发新话题写任务：自动创建独立会话并在话题内用卡片回复\n• 新话题发「绑定 <会话ID或名称>」：将该话题绑定到已有会话（如 gemini-36、agy-36）\n• 在话题内直接回复即续聊，发送「停止」可中断本话题任务', undefined, undefined, rOpts);
+        return this.send(chat, isGeminiTopic
+          ? '✅ 本群已开启「Gemini 话题群模式」（一话题 = 一条 Gemini.app 对话，支持并发与网页/App 新任务自动建话题）。\n• 发新话题：自动在 Gemini.app 新开独立对话并并发运行\n• 新话题发 `/resume <编号或标题>`：将该话题绑定到已有 Gemini 对话\n• 网页/App 新完成的任务会自动在本群起新话题并绑定，点进回复即可续聊'
+          : '✅ 本群已开启「话题群模式」（一话题一任务，仅 Owner 免 @）。\n• 发新话题写任务：自动创建独立会话并在话题内用卡片回复\n• 新话题发「绑定 <会话ID或名称>」：将该话题绑定到已有会话\n• 在话题内直接回复即续聊，发送「停止」可中断本话题任务', undefined, undefined, rOpts);
       }
       if ((gMatch = text.match(/^(?:\/bind|绑定群)\s+(.+)$/i))) {
         const arg = gMatch[1].trim();
@@ -738,7 +877,8 @@ export class Bridge {
           return this.send(chat, `当前模式：项目专属群（免 @）\n绑定会话：${sObj ? `${sObj.name} [${sObj.id}]` : groupBinding.sessionId}`);
         }
         const topicCount = Object.keys(groupBinding.topics || {}).length;
-        return this.send(chat, `当前模式：话题群模式（一话题一任务，免 @）\n已登记话题数：${topicCount}`, undefined, undefined, m.root_id ? { replyTo: m.root_id, replyInThread: true } : null);
+        const pfxNote = groupBinding.defaultThreadPrefix ? `\n默认执行端：Gemini 多话题中继（${groupBinding.defaultThreadPrefix}）` : '';
+        return this.send(chat, `当前模式：话题群模式（一话题一任务，免 @）${pfxNote}\n已登记话题数：${topicCount}`, undefined, undefined, m.root_id ? { replyTo: m.root_id, replyInThread: true } : null);
       }
 
       // Scheme 1: Topic Group routing (every top-level message / root_id is an isolated task thread!)
@@ -749,6 +889,11 @@ export class Bridge {
         let ref = groupBinding.topics[rootId];
 
         if (/^(?:\/unbind-topic|解绑话题)$/i.test(text)) {
+          const oldRef = groupBinding.topics[rootId];
+          const oldSess = oldRef ? this.sessions[oldRef.sourceChat]?.[oldRef.sessionId] : null;
+          if (oldSess?.threadId && groupBinding.defaultThreadPrefix && oldSess.threadId.startsWith(groupBinding.defaultThreadPrefix)) {
+            this.codex.call('gdev/unbindTopic', { threadId: oldSess.threadId }, 5000).catch(() => {});
+          }
           delete groupBinding.topics[rootId];
           this.save();
           return this.send(chat, '已解除当前话题的会话绑定。', undefined, undefined, replyOpts);
@@ -767,24 +912,31 @@ export class Bridge {
         let topicSession = ref ? this.sessions[ref.sourceChat]?.[ref.sessionId] : null;
         let topicSourceChat = ref?.sourceChat || chat;
         if (!topicSession) {
-          // Check if opening topic prefixed an existing DM session (e.g. "gemini-36 看下GPU")
-          const ownerChat = this.state.owner?.chatId;
-          let addressedExisting = null;
-          if (ownerChat) {
-            try { addressedExisting = this.addressedSession(ownerChat, text); } catch {}
-          }
-          if (addressedExisting) {
-            topicSourceChat = ownerChat;
-            topicSession = addressedExisting.session;
-            groupBinding.topics[rootId] = { sourceChat: topicSourceChat, sessionId: topicSession.id };
-            this.save();
-            text = addressedExisting.text;
-            if (!text) return this.send(chat, `✅ 本话题已绑定到【${topicSession.name} · ${topicSession.id}】。`, undefined, topicSession.id, replyOpts);
-          } else {
+          if (groupBinding.defaultThreadPrefix) {
             topicSourceChat = chat;
             topicSession = this.createUniqueSession(chat, text, { select: false });
+            topicSession.threadId = `${groupBinding.defaultThreadPrefix}${rootId}`;
             groupBinding.topics[rootId] = { sourceChat: topicSourceChat, sessionId: topicSession.id };
             this.save();
+          } else {
+            const ownerChat = this.state.owner?.chatId;
+            let addressedExisting = null;
+            if (ownerChat) {
+              try { addressedExisting = this.addressedSession(ownerChat, text); } catch {}
+            }
+            if (addressedExisting) {
+              topicSourceChat = ownerChat;
+              topicSession = addressedExisting.session;
+              groupBinding.topics[rootId] = { sourceChat: topicSourceChat, sessionId: topicSession.id };
+              this.save();
+              text = addressedExisting.text;
+              if (!text) return this.send(chat, `✅ 本话题已绑定到【${topicSession.name} · ${topicSession.id}】。`, undefined, topicSession.id, replyOpts);
+            } else {
+              topicSourceChat = chat;
+              topicSession = this.createUniqueSession(chat, text, { select: false });
+              groupBinding.topics[rootId] = { sourceChat: topicSourceChat, sessionId: topicSession.id };
+              this.save();
+            }
           }
         }
 
@@ -1075,7 +1227,33 @@ export class Bridge {
   }
 
   async onNotification(msg) {
-    const p = msg.params || {}; const run = this.runtimeForThread(p.threadId); if (!run) return;
+    const p = msg.params || {};
+    if (msg.method === 'gdev/events/ready') {
+      void this.pollGdevTopicEvents().catch(error => this.log('gdev_events_poll_error', this.safe(error.message)));
+      return;
+    }
+    if (msg.method === 'gdev/titleBound' && p.threadId && p.geminiTitle) {
+      const newTitle = String(p.geminiTitle).trim().slice(0, 60);
+      if (newTitle) {
+        const found = this.findSessionByThreadId(p.threadId);
+        if (found) {
+          found.session.name = newTitle;
+          const runMatch = this.runtimeForThread(p.threadId);
+          if (runMatch) runMatch.name = newTitle;
+          for (const binding of Object.values(this.groupBindings || {})) {
+            if (binding?.mode !== 'topic' || !binding.topics) continue;
+            for (const ref of Object.values(binding.topics)) {
+              if (ref.sourceChat === found.chat && ref.sessionId === found.session.id) {
+                ref.geminiTitle = newTitle;
+              }
+            }
+          }
+          this.save();
+        }
+      }
+      return;
+    }
+    const run = this.runtimeForThread(p.threadId); if (!run) return;
     if (msg.method === 'turn/started') {
       this.setActiveTurn(run, p.turn.id);
       return;

@@ -3,10 +3,11 @@ import { EventEmitter } from 'node:events';
 import { Codex } from './codex.mjs';
 
 export class ThreadRouter extends EventEmitter {
-  constructor(primary, { threadId, threadIds = [threadId], routeFile = null, endpointFile, routeName = 'mac', cwd, createClient = socket => new Codex(null, cwd, null, 'relay', { socket }) }) {
+  constructor(primary, { threadId, threadIds = [threadId], threadPrefix = '', routeFile = null, endpointFile, routeName = 'mac', cwd, createClient = socket => new Codex(null, cwd, null, 'relay', { socket }) }) {
     super();
     this.primary = primary;
     this.threadIds = new Set(threadIds.filter(Boolean));
+    this.threadPrefix = typeof threadPrefix === 'string' ? threadPrefix : '';
     this.routeFile = routeFile;
     this.routeMtimeMs = 0;
     this.endpointFile = endpointFile;
@@ -25,13 +26,16 @@ export class ThreadRouter extends EventEmitter {
       const parsed = JSON.parse(fs.readFileSync(this.routeFile, 'utf8'));
       const ids = Array.isArray(parsed.threadIds) ? parsed.threadIds : (parsed.threadId ? [parsed.threadId] : []);
       this.threadIds = new Set(ids.filter(Boolean));
+      if (typeof parsed.threadPrefix === 'string') this.threadPrefix = parsed.threadPrefix;
       this.routeMtimeMs = mtimeMs;
     } catch {}
   }
   ownsThread(threadId) {
+    if (typeof threadId !== 'string' || !threadId) return false;
     if (this.threadIds.has(threadId)) return true;
+    if (this.threadPrefix && threadId.startsWith(this.threadPrefix)) return true;
     this.reloadRoutes();
-    return this.threadIds.has(threadId);
+    return this.threadIds.has(threadId) || Boolean(this.threadPrefix && threadId.startsWith(this.threadPrefix));
   }
   isMacThread(threadId) { return (this.routeName === 'mac' && this.ownsThread(threadId)) || this.primary.isMacThread?.(threadId) || false; }
   isRoutedThread(threadId) { return this.ownsThread(threadId) || this.primary.isRoutedThread?.(threadId) || false; }

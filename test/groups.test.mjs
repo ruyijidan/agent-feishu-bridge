@@ -166,3 +166,80 @@ test('Scheme 2 Dedicated Group: 1:1 binding, zero-@ input, isolated cards, and n
   await bridge.receive(msg('这条没有@应该被忽略', { chat: 'grp_agy', chatType: 'group' }));
   assert.equal(codex.calls.length, beforeCalls);
 });
+
+test('Gemini Topic Group: concurrent prefixed topics, titleBound sync, and auto-created web topics', async t => {
+  const { bridge, codex, cards, msg } = setupGroups(t);
+  codex.routed.add('gdev:control');
+  const gdevEvents = [];
+  const boundTopics = [];
+  const ackedIds = [];
+  const origCall = codex.call.bind(codex);
+  codex.call = async (method, params = {}) => {
+    if (method === 'gdev/events/poll') return { events: [...gdevEvents] };
+    if (method === 'gdev/events/ack') {
+      ackedIds.push(...(params.eventIds || []));
+      for (const id of params.eventIds || []) {
+        const idx = gdevEvents.findIndex(e => e.id === id);
+        if (idx >= 0) gdevEvents.splice(idx, 1);
+      }
+      return { remaining: gdevEvents.length };
+    }
+    if (method === 'gdev/bindTopic') {
+      boundTopics.push({ threadId: params.threadId, geminiTitle: params.geminiTitle });
+      return { ok: true };
+    }
+    return origCall(method, params);
+  };
+
+  bridge.bindGroup({ chatId: 'grp_gemini', mode: 'topic', defaultThreadPrefix: 'gdev:' });
+
+  // Open two concurrent Gemini topics directly in grp_gemini
+  await bridge.receive(msg('分析磁盘占用', { chat: 'grp_gemini', chatType: 'group', id: 'g_top_1' }));
+  await bridge.receive(msg('检查显存日志', { chat: 'grp_gemini', chatType: 'group', id: 'g_top_2' }));
+  const starts = codex.calls.filter(c => c.method === 'turn/start');
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].params.threadId, 'gdev:g_top_1');
+  assert.equal(starts[1].params.threadId, 'gdev:g_top_2');
+  assert.equal(cards[0].options?.replyTo, 'g_top_1');
+  assert.equal(cards[1].options?.replyTo, 'g_top_2');
+
+  // Relay binds real Gemini title for Topic 1
+  await bridge.onNotification({ method: 'gdev/titleBound', params: { threadId: 'gdev:g_top_1', geminiTitle: '磁盘空间深度分析' } });
+  const top1Ref = bridge.groupBindings.grp_gemini.topics.g_top_1;
+  assert.equal(bridge.sessions.grp_gemini[top1Ref.sessionId].name, '磁盘空间深度分析');
+
+  // A brand-new web/Gemini.app task finishes -> pollGdevTopicEvents auto-creates a new top-level topic and binds it!
+  gdevEvents.push({
+    id: 'evt-web-1',
+    type: 'reply',
+    threadId: null,
+    geminiTitle: '网页任务-模型推理加速',
+    modelLabel: 'Carbon 高',
+    userPrompt: '如何导出 TensorRT',
+    answer: '使用 trtexec FP16 导出即可。',
+  });
+  await bridge.pollGdevTopicEvents();
+  assert.deepEqual(ackedIds, ['evt-web-1']);
+  const webCard = cards.at(-1);
+  assert.equal(webCard.chat, 'grp_gemini');
+  assert.equal(webCard.options, undefined); // top-level new topic!
+  assert.match(webCard.card.header.title.content, /网页任务-模型推理加速/);
+  assert.equal(boundTopics.length, 1);
+  assert.equal(boundTopics[0].threadId, `gdev:${webCard.id}`);
+  assert.equal(boundTopics[0].geminiTitle, '网页任务-模型推理加速');
+
+  // A follow-up reply from web for the same conversation routes INSIDE the existing topic!
+  gdevEvents.push({
+    id: 'evt-web-2',
+    type: 'reply',
+    threadId: `gdev:${webCard.id}`,
+    geminiTitle: '网页任务-模型推理加速',
+    modelLabel: 'Carbon 高',
+    userPrompt: '再看下延迟',
+    answer: '实测 12ms / frame。',
+  });
+  await bridge.pollGdevTopicEvents();
+  const followCard = cards.at(-1);
+  assert.equal(followCard.options?.replyTo, webCard.id);
+  assert.equal(followCard.options?.replyInThread, true);
+});

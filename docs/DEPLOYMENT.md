@@ -78,7 +78,11 @@
   1. **原生 macOS `Gemini.app` 模式（推荐，零浏览器）**：在 Mac 上运行 `GdevAX.app` LaunchAgent（监听仅本机用户可读写的 `0600` Unix Socket `~/.cache/gdev/ax.sock`），并在 Linux 服务器安装经受限 SSH 转发的 `/usr/local/bin/gdev-ax`（详细步骤见 [`gemini-dev-mcp/docs/GDEV_NATIVE_APP.md`](https://github.com/ruyijidan/gemini-dev-mcp/blob/main/docs/GDEV_NATIVE_APP.md)）。授权后，飞书内发消息直接静默操作原生 `Gemini.app`，无浏览器弹窗、无 CDP 风控，且 `Auto` / `Neon 高` / `Carbon 高` 全档位可用。
   2. **`ego-browser` 回退模式**：未配置 `GdevAX.app` 或显式发送 `/backend ego` 时自动回退至浏览器模式。
 - **默认保留思考模式（`GDEV_MODE=keep`）**：续聊不会覆盖对话当前已选的模型与思考等级；发送 `/model carbon high` / `/model neon high` / `/model auto` 时立即在原生 `Gemini.app` 生效。
-- **本机 `Gemini.app` 对话自动回传（`native-replies.json`）**：
+- **Gemini 多任务话题群（推荐，一话题 = 一条 `Gemini.app` 对话，支持并发）**：
+  - 在 `gdev-thread.route.json` 中配置 `"threadPrefix": "gdev:"`，并在飞书原生话题群发送 `/topic gemini`（或通过 `bridge/group/bind` 传入 `defaultThreadPrefix: "gdev:"`）；
+  - 群内每发 1 条新话题会自动分配独立线程 `gdev:<rootId>`，中继持短 UI 锁（~2–4 秒）提交到 `Gemini.app` 后立即释放，可连续开启多个话题让 Gemini 云端并发执行；
+  - 后台巡检侧边栏全部任务状态（`running` / `needs_attention` / `completed` / 新增置顶）：在网页版或 `Gemini.app` 多开的任务一旦完成或等待工具授权，已有话题自动推回原话题，尚未建话题则自动在群内新起一条顶层话题卡片并绑定，点进回复即可续聊（遇授权弹窗可直接回复 `允许` / `始终允许` / `拒绝`）。
+- **单群兼容模式（`native-replies.json`）**：
   - `relays/gdev/relay.mjs` 将已完成轮次与窗口基线持久化到 `${BRIDGE_STATE_DIR}/${GDEV_ROUTE_NAME}-turns.json`（首次启动自动写入锚点 `gdev-anchor-init`），在 `native-replies.json` 中登记对应 `sessionId`、`threadId` 与 `turnId: "gdev-anchor-init"` 后，你在 Mac `Gemini.app` 或终端 `gdev` 里直接发起的新对话与回复都会自动推送通知到绑定的飞书专属群（仅点击侧边栏浏览旧对话时静默学习基线，不重复刷屏）。
   - 飞书内可随时发送 `/sync off` / `/sync on` 暂停或恢复本机自动同步。
 - **实时 MCP 工具进度与 600s 默认超时**：
