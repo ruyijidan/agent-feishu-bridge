@@ -1121,7 +1121,7 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
         if (targetTitle && landed && !titlesMatch(landed, targetTitle, prefs.mcpPrefix)) {
           return { ok: false, error: `当前窗口停留在「${landed}」而非目标对话「${targetTitle}」，为避免串发已中止，请重试。` };
         }
-        if (inspBefore.has_permission_prompt && prefs.yolo) {
+        if (inspBefore.has_permission_prompt && hasActionablePermissionButton(inspBefore) && prefs.yolo) {
           const check = evaluatePermissionPrompt(inspBefore, prefs, { isFeishuRun: true });
           if (check.trusted) {
             await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
@@ -1133,6 +1133,26 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
         beforeLastHash = sha256Short(inspBefore.last_assistant_text || '');
         modelLabel = cleanModelDesc(inspBefore.model_desc) || modelLabel;
         recordChatBaseline({ convId: targetConvId, title: targetTitle }, inspBefore, { isMcp: !prefs.noMention && Boolean(prefs.server) });
+        if (inspBefore.is_generating) {
+          const finalPromptQueued = preparePromptForApp(promptText, prefs, beforeAssistantCount === 0);
+          run.backend = 'app';
+          run.modelLabel = modelLabel;
+          run.beforeAssistantCount = beforeAssistantCount;
+          run.beforeTotalRows = beforeTotalRows;
+          run.beforeLastHash = beforeLastHash;
+          run.convId = targetConvId || '';
+          run.geminiTitle = targetTitle || '';
+          run.isMcpRun = !prefs.noMention && Boolean(prefs.server);
+          run.waitingForIdle = true;
+          run.queuedPrompt = finalPromptQueued;
+          run.sawGenerating = true;
+          run.lastCheckedAt = Date.now();
+          run.idleConfirmTicks = 0;
+          if ((targetConvId || targetTitle) && topicMode) {
+            bindTopic(run.threadId, { convId: targetConvId, geminiTitle: targetTitle });
+          }
+          return { ok: true, queued: true, convId: targetConvId, resolvedTitle: targetTitle, modelLabel };
+        }
       }
     }
 
@@ -1148,12 +1168,29 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
     const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: finalPrompt, timeoutMs: 18000 });
     if (!sendRes.ok) {
       const reason = sendRes.blocked_by || sendRes.error || 'unknown';
+      if (reason === 'is_generating' && !shouldCreateNew) {
+        run.backend = 'app';
+        run.modelLabel = modelLabel;
+        run.beforeAssistantCount = beforeAssistantCount;
+        run.beforeTotalRows = beforeTotalRows;
+        run.beforeLastHash = beforeLastHash;
+        run.convId = targetConvId || '';
+        run.geminiTitle = targetTitle || '';
+        run.isMcpRun = !prefs.noMention && Boolean(prefs.server);
+        run.waitingForIdle = true;
+        run.queuedPrompt = finalPrompt;
+        run.sawGenerating = true;
+        run.lastCheckedAt = Date.now();
+        run.idleConfirmTicks = 0;
+        if ((targetConvId || targetTitle) && topicMode) {
+          bindTopic(run.threadId, { convId: targetConvId, geminiTitle: targetTitle });
+        }
+        return { ok: true, queued: true, convId: targetConvId, resolvedTitle: targetTitle, modelLabel };
+      }
       const friendly =
-        reason === 'is_generating'
-          ? '目标对话正在生成中，请等本轮完成后再发，或先回复「停止」'
-          : reason === 'permission_prompt_present'
-            ? '目标对话正在等待工具授权确认，请先回复「允许」/「始终允许」'
-            : reason;
+        reason === 'permission_prompt_present'
+          ? '目标对话正在等待工具授权确认，请先回复「允许」/「始终允许」'
+          : reason;
       return { ok: false, error: `发送消息到 Gemini.app 失败：${friendly}` };
     }
 
@@ -1249,7 +1286,52 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
   if (insp.is_generating) {
     run.sawGenerating = true;
     run.idleConfirmTicks = 0;
-    emitProgressForRun(run, prefs);
+    if (run.waitingForIdle) {
+      emitProgressForRun(run, prefs, `⏳ 目标对话「${latestTitle || '当前对话'}」上一轮仍在生成中，你的指令已排队等待自动发送…`);
+    } else {
+      emitProgressForRun(run, prefs);
+    }
+    return false;
+  }
+
+  if (run.waitingForIdle && run.queuedPrompt) {
+    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+    if (latestTitle && !titlesMatch(curWin, latestTitle, prefs.mcpPrefix)) {
+      const sel = await selectChatAndVerify({ convId: run.convId, title: latestTitle }, prefs, { maxAttempts: 2 });
+      if (!sel.ok) {
+        emitProgressForRun(run, prefs, `⏳ 等待切回目标对话「${latestTitle}」以发送排队指令…`);
+        return false;
+      }
+      await sleep(250);
+    }
+    const freshInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+    if (freshInsp?.ok && freshInsp.is_generating) return false;
+    const queuedText = run.queuedPrompt;
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: queuedText, timeoutMs: 18000 });
+    if (restoreConvId && restoreConvId !== run.convId) {
+      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+    } else if (!restoreConvId && restoreTitle && latestTitle && !titlesMatch(restoreTitle, latestTitle, prefs.mcpPrefix)) {
+      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+    }
+    if (!sendRes?.ok) {
+      const reason = sendRes?.blocked_by || sendRes?.error || 'unknown';
+      if (reason === 'is_generating') return false;
+      completeFeishuRun(run, 'failed', '', `排队指令发送失败：${reason}`);
+      return true;
+    }
+    const baseInsp = freshInsp?.ok ? freshInsp : insp;
+    run.waitingForIdle = false;
+    run.queuedPrompt = '';
+    run.startedAtMs = Date.now();
+    run.beforeAssistantCount = Number(baseInsp.assistant_count || 0);
+    run.beforeTotalRows = Number(baseInsp.total_chat_rows || 0);
+    run.beforeLastHash = sha256Short(baseInsp.last_assistant_text || '');
+    run.sawGenerating = Boolean(sendRes.is_generating);
+    run.idleConfirmTicks = 0;
+    run.seenToolCount = 0;
+    run.lastCheckedAt = Date.now();
+    const goalPrefix = run.goal ? `🎯 Goal 模式（第 ${run.goal.round}/${run.goal.maxRounds} 轮） · ` : '';
+    emitProgressForRun(run, prefs, `✅ 上一轮已结束，${goalPrefix}已自动发送排队指令到「${latestTitle || 'Gemini.app'}」，云端执行中…`);
     return false;
   }
 
@@ -1302,7 +1384,8 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
     const blockedMatch = replyText.match(/^\s*GOAL_BLOCKED(?::\s*(.*))?$/m);
     const elapsedTotal = formatDurationShort(Date.now() - g.startedAtMs);
 
-    if (isDone) {
+    const pendingSteers = Array.isArray(run.queuedSteers) && run.queuedSteers.length ? run.queuedSteers.splice(0) : [];
+    if (isDone && pendingSteers.length === 0) {
       completeFeishuRun(run, 'completed', `✅ **Goal 已达成**（共 ${g.round}/${g.maxRounds} 轮 · 总耗时 ${elapsedTotal}）\n\n${replyText}`);
       return true;
     }
@@ -1341,7 +1424,8 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
       await sleep(250);
     }
 
-    const nextPrompt = buildGoalRoundPrompt(g.text, g.round, g.maxRounds);
+    const steerAppendix = pendingSteers.length ? `\n\n用户新补充要求：\n${pendingSteers.join('\n')}` : '';
+    const nextPrompt = buildGoalRoundPrompt(g.text, g.round, g.maxRounds) + steerAppendix;
     const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 18000 });
 
     if (restoreConvId && restoreConvId !== run.convId) {
@@ -1357,6 +1441,46 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
     }
 
     // Reset per-round tracking & give the new round a fresh timeoutSec window
+    run.startedAtMs = Date.now();
+    run.beforeAssistantCount = assistCount;
+    run.beforeTotalRows = totalRows;
+    run.beforeLastHash = replyHash;
+    run.sawGenerating = Boolean(sendRes.is_generating);
+    run.idleConfirmTicks = 0;
+    run.seenToolCount = 0;
+    run.lastCheckedAt = Date.now();
+    return false;
+  }
+
+  if (Array.isArray(run.queuedSteers) && run.queuedSteers.length > 0 && !run.interrupted) {
+    const steerText = run.queuedSteers.splice(0).join('\n\n');
+    recordDeliveredHash(replyText);
+    saveStore();
+    emitProgressForRun(
+      run,
+      prefs,
+      `📝 本轮已完成，正在自动发送你排队的补充要求…\n> 上一轮摘要：${compactOneLine(replyText, 140)}`
+    );
+    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+    if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
+      const sel = await selectChatAndVerify({ convId: run.convId, title: finalTitle }, prefs, { maxAttempts: 2 });
+      if (!sel.ok) {
+        completeFeishuRun(run, 'completed', `${replyText}\n\n---\n⚠️ 自动续发补充要求时切换对话失败（${sel.error}），请手动重发补充要求。`);
+        return true;
+      }
+      await sleep(250);
+    }
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: steerText, timeoutMs: 18000 });
+    if (restoreConvId && restoreConvId !== run.convId) {
+      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+    } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
+      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+    }
+    if (!sendRes?.ok) {
+      const reason = sendRes?.blocked_by || sendRes?.error || 'send_failed';
+      completeFeishuRun(run, 'completed', `${replyText}\n\n---\n⚠️ 自动续发补充要求失败（${reason}），请稍后重发。`);
+      return true;
+    }
     run.startedAtMs = Date.now();
     run.beforeAssistantCount = assistCount;
     run.beforeTotalRows = totalRows;
@@ -1604,7 +1728,7 @@ async function monitorTick() {
             emitProgressForRun(bgRun, prefs);
           } else if (item.status === 'needs_attention') {
             peekCandidates.push({ kind: 'feishu-attn', convId: cid, title, run: bgRun });
-          } else if (item.status === 'completed' || (bgRun.sawGenerating && item.status === 'idle') || now - (bgRun.lastCheckedAt || 0) >= 20_000) {
+          } else if (item.status === 'completed' || ((bgRun.sawGenerating || bgRun.waitingForIdle) && item.status === 'idle') || now - (bgRun.lastCheckedAt || 0) >= 20_000) {
             bgRun.lastCheckedAt = now;
             peekCandidates.push({ kind: 'feishu-check', convId: cid, title, run: bgRun });
           }
@@ -2080,7 +2204,10 @@ async function executeTurn(run, promptText) {
       const titleInfo = sub.resolvedTitle && !isTemporaryPromptTitle(sub.resolvedTitle, actualPrompt) ? `「${sub.resolvedTitle}」` : '新对话';
       const modelInfo = sub.modelLabel ? `（${sub.modelLabel}）` : '';
       const goalPrefix = run.goal ? `🎯 Goal 模式（第 1/${run.goal.maxRounds} 轮）` : '';
-      emitProgressForRun(run, prefs, `${goalPrefix ? goalPrefix + ' · ' : ''}已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`);
+      const msg = sub.queued
+        ? `⏳ ${titleInfo}${modelInfo} 正在执行上一轮，${goalPrefix ? goalPrefix + '已' : '已'}自动排队——当前轮结束后立即自动发送（发「停止」可取消排队）。`
+        : `${goalPrefix ? goalPrefix + ' · ' : ''}已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`;
+      emitProgressForRun(run, prefs, msg);
       if (monitorTimer) {
         clearTimeout(monitorTimer);
         scheduleNextMonitor();
@@ -2206,7 +2333,57 @@ function handlePeer(peer) {
         return reply(listTurnsResponse(threadId, m.params || {}));
       }
       if (m.method === 'turn/steer') {
-        return send({ id: m.id, error: { code: -32000, message: '本话题的 Gemini 任务正在回复中，请等本轮完成、发「停止」中断，或新开一个话题并发执行其他任务。' } });
+        const run = inFlightRuns.get(threadId);
+        if (!run) {
+          return send({ id: m.id, error: { code: -32000, message: 'no active turn' } });
+        }
+        const steerText = extractInputText(m.params?.input).trim();
+        if (!steerText) return reply({});
+        const prefs = loadPrefs();
+        if (/^(?:\/approve(?:\s+(once|always|deny))?|允许一次|允许|始终允许|拒绝)$/i.test(steerText)) {
+          let mode = 'once';
+          if (/始终允许|always/i.test(steerText)) mode = 'always';
+          else if (/拒绝|deny/i.test(steerText)) mode = 'deny';
+          reply({});
+          void withUiLock(async () => {
+            if (run.convId || run.geminiTitle) {
+              const st = await runAxAsync(['status'], { timeoutMs: 6000 });
+              const activeTitle = stripGeminiWindowTitle(st?.window_title);
+              if (!titlesMatch(activeTitle, run.geminiTitle, prefs.mcpPrefix)) {
+                await safePeekChat({ convId: run.convId, title: run.geminiTitle }, { restoreTitle: activeTitle }, { approveMode: mode });
+                return;
+              }
+            }
+            await runAxAsync(['approve', '--mode', mode], { timeoutMs: 8000 });
+          });
+          emitProgressForRun(run, prefs, `已执行授权操作（${mode}），继续运行当前轮次…`);
+          return;
+        }
+        if (steerText.startsWith('/goal ')) {
+          const { maxRounds, goalText } = parseGoalCommand(steerText.slice('/goal'.length).trim());
+          if (goalText) {
+            if (run.goal) {
+              run.goal.text = goalText;
+              if (/--max|-m|--rounds/.test(steerText)) run.goal.maxRounds = maxRounds;
+            } else {
+              run.goal = { text: goalText, round: 1, maxRounds, startedAtMs: run.startedAtMs || Date.now(), history: [] };
+            }
+            if (run.waitingForIdle) {
+              run.queuedPrompt = buildGoalRoundPrompt(goalText, 1, run.goal.maxRounds);
+            }
+            reply({});
+            emitProgressForRun(run, prefs, `🎯 已更新本话题 Goal 目标为「${compactOneLine(goalText, 80)}」，当前轮结束后自动按新目标推进…`);
+            return;
+          }
+        }
+        if (run.waitingForIdle) {
+          run.queuedPrompt = run.queuedPrompt ? `${run.queuedPrompt}\n\n补充要求：${steerText}` : steerText;
+        } else {
+          (run.queuedSteers ||= []).push(steerText);
+        }
+        reply({});
+        emitProgressForRun(run, prefs, `📝 已排队收到补充要求「${compactOneLine(steerText, 80)}」，当前轮结束后自动继续发送…`);
+        return;
       }
       if (m.method === 'turn/interrupt') {
         const run = inFlightRuns.get(threadId);
