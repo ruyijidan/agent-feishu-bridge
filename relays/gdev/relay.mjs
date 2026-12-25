@@ -844,6 +844,54 @@ async function ensureMcpPrefixInApp({ convId = '', title = '', restoreConvId = '
   return cleanTitle;
 }
 
+function titlesMatch(a, b, prefix = DEFAULT_MCP_PREFIX) {
+  const ca = stripGeminiWindowTitle(a);
+  const cb = stripGeminiWindowTitle(b);
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  return stripMcpPrefix(ca, prefix) === stripMcpPrefix(cb, prefix);
+}
+
+async function selectChatAndVerify({ convId = '', title = '' }, prefs, { maxAttempts = 2 } = {}) {
+  const pfx = prefs?.mcpPrefix ?? DEFAULT_MCP_PREFIX;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const selArgs = convId ? ['select', '--conv-id', convId] : ['select', '--match', title];
+    const sel = await runAxAsync(selArgs, { timeoutMs: 8000 });
+    if (!sel?.ok) {
+      if (attempt === maxAttempts) return { ok: false, error: sel?.error || 'select_failed' };
+      await sleep(300);
+      continue;
+    }
+    const expectedTitle = sel.selected?.title || title;
+    const expectedConvId = sel.selected?.conv_id || convId;
+    if (!expectedTitle || titlesMatch(sel.window_title, expectedTitle, pfx)) {
+      return {
+        ok: true,
+        convId: expectedConvId,
+        title: expectedTitle,
+        windowTitle: stripGeminiWindowTitle(sel.window_title),
+      };
+    }
+    for (let w = 0; w < 8; w++) {
+      await sleep(380);
+      const st = await runAxAsync(['status'], { timeoutMs: 6000 });
+      if (st?.ok && titlesMatch(st.window_title, expectedTitle, pfx)) {
+        return {
+          ok: true,
+          convId: expectedConvId,
+          title: expectedTitle,
+          windowTitle: stripGeminiWindowTitle(st.window_title),
+        };
+      }
+    }
+  }
+  const stLast = await runAxAsync(['status'], { timeoutMs: 6000 });
+  return {
+    ok: false,
+    error: `window_switch_timeout(expected=${title || convId}, actual=${stripGeminiWindowTitle(stLast?.window_title) || 'unknown'})`,
+  };
+}
+
 async function safePeekChat(
   { convId = '', title = '' },
   { restoreConvId = '', restoreTitle = '' },
@@ -858,10 +906,9 @@ async function safePeekChat(
     if ((curInsp.input_box?.current_value_len || 0) > 0) {
       return { ok: false, skipped: 'user_typing' };
     }
-    const selArgs = convId ? ['select', '--conv-id', convId] : ['select', '--match', title];
-    const sel = await runAxAsync(selArgs, { timeoutMs: 8000 });
+    const sel = await selectChatAndVerify({ convId, title }, prefs || loadPrefs(), { maxAttempts: 1 });
     if (!sel.ok) return { ok: false, skipped: sel.error || 'select_failed' };
-    await sleep(550);
+    await sleep(250);
   }
 
   let targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
@@ -1048,18 +1095,28 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
         }
       }
       const curTitle = stripGeminiWindowTitle(st.window_title);
-      if ((targetConvId || targetTitle) && curTitle !== targetTitle) {
-        const selArgs = targetConvId ? ['select', '--conv-id', targetConvId] : ['select', '--match', targetTitle];
-        const sel = await runAxAsync(selArgs, { timeoutMs: 8000 });
+      if ((targetConvId || targetTitle) && !titlesMatch(curTitle, targetTitle, prefs.mcpPrefix)) {
+        const sel = await selectChatAndVerify({ convId: targetConvId, title: targetTitle }, prefs, { maxAttempts: 2 });
         if (!sel.ok) {
-          return { ok: false, error: `在 Gemini.app 侧边栏找不到已绑定对话「${targetTitle || targetConvId}」。可发送 /gnew 重开，或 /resume <编号> 重新绑定。` };
+          return { ok: false, error: `切换到已绑定对话「${targetTitle || targetConvId}」失败（${sel.error}）。为避免串发到其它对话已中止，请重试或发送 /resume 重新绑定。` };
         }
-        if (sel.selected?.conv_id) targetConvId = sel.selected.conv_id;
-        if (sel.selected?.title) targetTitle = sel.selected.title;
-        await sleep(500);
+        if (sel.convId) targetConvId = sel.convId;
+        if (sel.title) targetTitle = sel.title;
+        await sleep(250);
       }
       const inspBefore = await runAxAsync(['inspect'], { timeoutMs: 10000 });
       if (inspBefore?.ok) {
+        const landed = stripGeminiWindowTitle(inspBefore.window_title);
+        if (targetTitle && landed && !titlesMatch(landed, targetTitle, prefs.mcpPrefix)) {
+          return { ok: false, error: `当前窗口停留在「${landed}」而非目标对话「${targetTitle}」，为避免串发已中止，请重试。` };
+        }
+        if (inspBefore.has_permission_prompt && prefs.yolo) {
+          const check = evaluatePermissionPrompt(inspBefore, prefs, { isFeishuRun: true });
+          if (check.trusted) {
+            await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
+            await sleep(800);
+          }
+        }
         beforeAssistantCount = Number(inspBefore.assistant_count || 0);
         beforeTotalRows = Number(inspBefore.total_chat_rows || 0);
         beforeLastHash = sha256Short(inspBefore.last_assistant_text || '');
@@ -1077,9 +1134,16 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
 
     const isFirstTurn = shouldCreateNew || beforeAssistantCount === 0;
     const finalPrompt = preparePromptForApp(promptText, prefs, isFirstTurn);
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: finalPrompt, timeoutMs: 12000 });
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: finalPrompt, timeoutMs: 18000 });
     if (!sendRes.ok) {
-      return { ok: false, error: `发送消息到 Gemini.app 失败：${sendRes.error || 'unknown'}` };
+      const reason = sendRes.blocked_by || sendRes.error || 'unknown';
+      const friendly =
+        reason === 'is_generating'
+          ? '目标对话正在生成中，请等本轮完成后再发，或先回复「停止」'
+          : reason === 'permission_prompt_present'
+            ? '目标对话正在等待工具授权确认，请先回复「允许」/「始终允许」'
+            : reason;
+      return { ok: false, error: `发送消息到 Gemini.app 失败：${friendly}` };
     }
 
     // For new chats, capture immutable conv_id from sidebar[0] right away (~1-4s)
@@ -1110,7 +1174,7 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
     run.convId = resolvedConvId || '';
     run.geminiTitle = resolvedTitle || '';
     run.isMcpRun = !prefs.noMention && Boolean(prefs.server);
-    run.sawGenerating = false;
+    run.sawGenerating = Boolean(sendRes.is_generating);
     run.lastCheckedAt = Date.now();
     run.idleConfirmTicks = 0;
 
@@ -1131,6 +1195,9 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
 
 async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = [], restoreConvId = '', restoreTitle = '' } = {}) {
   const winTitle = stripGeminiWindowTitle(insp.window_title);
+  if (run.convId && run.geminiTitle && winTitle && !titlesMatch(winTitle, run.geminiTitle, prefs.mcpPrefix)) {
+    return false;
+  }
   const sbItem = run.convId
     ? sidebarItems.find(i => i.conv_id === run.convId)
     : sidebarItems.find(i => i.title === winTitle);
@@ -1180,13 +1247,15 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
   const assistCount = Number(insp.assistant_count || 0);
   const totalRows = Number(insp.total_chat_rows || 0);
 
-  const advanced = Boolean(
+  // Never treat totalRows increase alone as completion — sending our own user prompt increments totalRows immediately!
+  const assistantChanged = Boolean(
     replyText && (
       assistCount > run.beforeAssistantCount ||
-      totalRows > run.beforeTotalRows ||
       (replyHash && replyHash !== run.beforeLastHash)
     )
   );
+  const tooEarlyBeforeStart = !run.sawGenerating && (Date.now() - run.startedAtMs < 5000) && assistCount <= run.beforeAssistantCount;
+  const advanced = assistantChanged && !tooEarlyBeforeStart;
 
   if (!advanced) {
     emitProgressForRun(run, prefs);
@@ -1252,23 +1321,27 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
 
     // Already inside monitorTick()'s uiLock — ensure target chat is selected, send next round directly (no deadlock!)
     const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-    if (finalTitle && curWin !== finalTitle) {
-      const selArgs = run.convId ? ['select', '--conv-id', run.convId] : ['select', '--match', finalTitle];
-      await runAxAsync(selArgs, { timeoutMs: 8000 });
-      await sleep(450);
+    if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
+      const sel = await selectChatAndVerify({ convId: run.convId, title: finalTitle }, prefs, { maxAttempts: 2 });
+      if (!sel.ok) {
+        completeFeishuRun(run, 'completed', `⚠️ Goal 第 ${g.round}/${g.maxRounds} 轮切换目标对话失败（${sel.error}），保留第 ${prevRound} 轮结果：\n\n${replyText}`);
+        return true;
+      }
+      await sleep(250);
     }
 
     const nextPrompt = buildGoalRoundPrompt(g.text, g.round, g.maxRounds);
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 12000 });
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 18000 });
 
     if (restoreConvId && restoreConvId !== run.convId) {
       await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-    } else if (!restoreConvId && restoreTitle && restoreTitle !== finalTitle) {
+    } else if (!restoreConvId && restoreTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
       await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
     }
 
     if (!sendRes?.ok) {
-      completeFeishuRun(run, 'completed', `⚠️ Goal 第 ${g.round}/${g.maxRounds} 轮续发失败（${sendRes?.error || 'send_failed'}），保留第 ${prevRound} 轮结果：\n\n${replyText}`);
+      const reason = sendRes?.blocked_by || sendRes?.error || 'send_failed';
+      completeFeishuRun(run, 'completed', `⚠️ Goal 第 ${g.round}/${g.maxRounds} 轮续发失败（${reason}），保留第 ${prevRound} 轮结果：\n\n${replyText}`);
       return true;
     }
 
@@ -1277,7 +1350,7 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
     run.beforeAssistantCount = assistCount;
     run.beforeTotalRows = totalRows;
     run.beforeLastHash = replyHash;
-    run.sawGenerating = false;
+    run.sawGenerating = Boolean(sendRes.is_generating);
     run.idleConfirmTicks = 0;
     run.seenToolCount = 0;
     run.lastCheckedAt = Date.now();
