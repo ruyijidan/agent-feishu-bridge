@@ -8,7 +8,7 @@ import { ThreadRouter } from './thread-router.mjs';
 import { Bridge } from './bridge.mjs';
 import { RemoteWatches } from './remote-watches.mjs';
 import { serveControl } from './control.mjs';
-import { extractCardHeaderTitle } from './cards.mjs';
+import { extractCardHeaderTitle, extractPostTitle } from './cards.mjs';
 
 process.umask(0o077);
 const config = readConfig();
@@ -89,6 +89,7 @@ try {
         const message = result.data?.items?.find(x => x.message_id === messageId && x.chat_id === chat);
         if (!message || message.sender?.sender_type !== 'app' || message.sender?.id_type !== 'app_id' || message.sender?.id !== config.appId) return null;
         if (message.msg_type === 'interactive') return extractCardHeaderTitle(message.body?.content);
+        if (message.msg_type === 'post') return extractPostTitle(message.body?.content);
         if (message.msg_type !== 'text') return null;
         const body = JSON.parse(message.body?.content || '{}');
         return typeof body.text === 'string' ? body.text : null;
@@ -118,6 +119,20 @@ try {
           log('feishu_card_sent', { chat, messageId: result.data?.message_id, replyTo: options?.replyTo || undefined });
           return result.data?.message_id;
         } catch (error) { if (attempt === 2) throw new Error(`飞书卡片未发送：${error.message}`); await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); }
+      }
+    },
+    sendPost: async (chat, post, deliveryId, options = {}) => {
+      const uuid = deliveryId || crypto.randomUUID();
+      const payload = post?.zh_cn || post?.en_us ? post : { zh_cn: post };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const result = options?.replyTo
+            ? await client.im.v1.message.reply({ path: { message_id: options.replyTo }, data: { msg_type: 'post', content: JSON.stringify(payload), reply_in_thread: Boolean(options.replyInThread), uuid } })
+            : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chat, msg_type: 'post', content: JSON.stringify(payload), uuid } });
+          if (result.code !== 0) throw new Error(`飞书富文本发送失败 ${result.code}: ${result.msg}`);
+          log('feishu_post_sent', { chat, messageId: result.data?.message_id, replyTo: options?.replyTo || undefined });
+          return result.data?.message_id;
+        } catch (error) { if (attempt === 2) throw new Error(`飞书富文本未发送：${error.message}`); await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); }
       }
     },
     patchCard: async (messageId, card) => {

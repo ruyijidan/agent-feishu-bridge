@@ -7,6 +7,20 @@ const STATUS_META = {
 };
 
 export const MAX_CARD_BODY_BYTES = 7000;
+export const MAX_SUMMARY_CHARS = 60;
+
+const MCP_PREFIX_RE = /^(?:🔧\uFE0F?)\s*/u;
+
+export function parseTopicLabel(rawLabel) {
+  const raw = String(rawLabel || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return { cleanLabel: '原有任务', hasMcpPrefix: false };
+  const hasMcpPrefix = MCP_PREFIX_RE.test(raw);
+  const stripped = hasMcpPrefix ? raw.replace(MCP_PREFIX_RE, '').trim() : raw;
+  return {
+    cleanLabel: stripped || '原有任务',
+    hasMcpPrefix,
+  };
+}
 
 export function formatElapsed(ms) {
   const sec = Math.max(1, Math.round((Number(ms) || 0) / 1000));
@@ -39,6 +53,32 @@ export function normalizeFeishuMarkdown(text) {
   return out;
 }
 
+export function summarizeCardBody(sanitizedBody, maxChars = MAX_SUMMARY_CHARS) {
+  let s = normalizeFeishuMarkdown(String(sanitizedBody || ''));
+  if (!s.trim()) return '';
+  s = s.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, ' ');
+  s = s.replace(/<\/?[a-zA-Z][^>\n]*>/g, ' ');
+  s = s.replace(/```[^\n`]*\n?/g, ' ').replace(/```/g, ' ');
+  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  s = s.replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/gm, ' ');
+  s = s.replace(/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/gm, ' ');
+  s = s.replace(/^\s*#{1,6}\s+/gm, ' ');
+  s = s.replace(/(?:^|\s)#{1,6}(?=\s|$)/g, ' ');
+  s = s.replace(/^\s*>\s?/gm, ' ');
+  s = s.replace(/^\s*(?:[*+-]|\d+\.)\s+(?:\[[ xX]\]\s+)?/gm, ' ');
+  s = s.replace(/\|/g, ' ');
+  s = s.replace(/(\*\*|__|~~|`+)/g, '');
+  s = s.replace(/(^|[\s(（【「『"'])\*(?=\S)|(?<=\S)\*(?=[\s)）】」』"',.，。!！?？:：;；]|$)/g, '$1');
+  s = s.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const chars = Array.from(s);
+  if (chars.length > maxChars) {
+    return chars.slice(0, maxChars).join('').trimEnd() + '…';
+  }
+  return s;
+}
+
 export function truncateUtf8Bytes(text, maxBytes = MAX_CARD_BODY_BYTES, suffix = '\n\n…（内容较长，完整内容见下方消息）') {
   const raw = String(text || '');
   if (Buffer.byteLength(raw) <= maxBytes) return { text: raw, truncated: false };
@@ -67,10 +107,15 @@ export function buildTaskCard({
   promptPreview = '',
   note = '',
   mentionOpenId = '',
+  topicMode = false,
   maxBodyBytes = MAX_CARD_BODY_BYTES,
 }) {
   const meta = STATUS_META[status] || STATUS_META.running;
-  const title = `【${label || '原有任务'} · ${sessionId || 'default'}】`;
+  const sid = sessionId || 'default';
+  const parsedTopic = parseTopicLabel(label);
+  const title = topicMode
+    ? parsedTopic.cleanLabel
+    : `【${label || '原有任务'} · ${sid}】`;
 
   const statsParts = [`**${meta.badge}**`];
   if (elapsedMs > 0) statsParts.push(`耗时 ${formatElapsed(elapsedMs)}`);
@@ -95,6 +140,7 @@ export function buildTaskCard({
   }
 
   const normalizedBody = normalizeFeishuMarkdown(String(body || '').trim());
+  const summaryContent = summarizeCardBody(normalizedBody, MAX_SUMMARY_CHARS);
   let truncated = false;
   if (normalizedBody) {
     const res = truncateUtf8Bytes(normalizedBody, maxBodyBytes);
@@ -108,22 +154,37 @@ export function buildTaskCard({
 
   const defaultNote =
     status === 'running'
-      ? `进度原地刷新，不重复弹窗 · 发送「停止 ${sessionId || 'default'}」可中断 · 引用本卡片可续聊`
+      ? (topicMode
+          ? '进度原地刷新，不重复弹窗 · 在本话题发「停止」可中断'
+          : `进度原地刷新，不重复弹窗 · 发送「停止 ${sid}」可中断 · 引用本卡片可续聊`)
       : status === 'attention'
         ? '需要你的回复才能继续 · 请按上方格式回复'
-        : '引用本卡片即可直接续聊此会话（无需手写前缀）';
+        : (topicMode
+            ? '直接在本话题回复即可续聊'
+            : '引用本卡片即可直接续聊此会话（无需手写前缀）');
 
-  const footerText = String(note || defaultNote).replace(/[<>]/g, '');
+  const baseNote = String(note || defaultNote);
+  let rawFooter = baseNote;
+  if (topicMode) {
+    const topicMeta = parsedTopic.hasMcpPrefix ? `🔧 ${sid}` : `#${sid}`;
+    rawFooter = baseNote ? `${topicMeta} · ${baseNote}` : topicMeta;
+  }
+  const footerText = rawFooter.replace(/[<>]/g, '');
   elements.push({
     tag: 'markdown',
     text_size: 'notation',
     content: `<font color="grey">${footerText}</font>`,
   });
 
+  const cardConfig = { wide_screen_mode: true, update_multi: true };
+  if (summaryContent) {
+    cardConfig.summary = { content: summaryContent };
+  }
+
   return {
     card: {
       schema: '2.0',
-      config: { wide_screen_mode: true, update_multi: true },
+      config: cardConfig,
       header: {
         template: meta.template,
         title: { tag: 'plain_text', content: title },
@@ -133,6 +194,32 @@ export function buildTaskCard({
       },
     },
     truncated,
+  };
+}
+
+export function buildTopicRootPost({
+  label,
+  sessionId = 'default',
+  promptPreview = '',
+  modelLabel = '',
+}) {
+  const sid = sessionId || 'default';
+  const { cleanLabel, hasMcpPrefix } = parseTopicLabel(label);
+  const content = [];
+  const cleanPrompt = summarizeCardBody(promptPreview, 90);
+  if (cleanPrompt) {
+    content.push([{ tag: 'text', text: `提问：${cleanPrompt}` }]);
+  }
+  const metaParts = [hasMcpPrefix ? `🔧 ${sid}` : `#${sid}`];
+  const cleanModel = String(modelLabel || '').replace(/\s+/g, ' ').trim();
+  if (cleanModel) metaParts.push(`模型：${cleanModel}`);
+  metaParts.push('来自网页/App · 点进本话题回复即可续聊');
+  content.push([{ tag: 'text', text: metaParts.join(' · ') }]);
+  return {
+    zh_cn: {
+      title: cleanLabel,
+      content,
+    },
   };
 }
 
@@ -148,5 +235,25 @@ export function extractCardHeaderTitle(rawBodyContent) {
   if (typeof parsed.title === 'string' && parsed.title.trim()) return parsed.title.trim();
   const headerTitle = parsed.header?.title?.content;
   if (typeof headerTitle === 'string' && headerTitle.trim()) return headerTitle.trim();
+  return null;
+}
+
+export function extractPostTitle(rawBodyContent) {
+  if (!rawBodyContent) return null;
+  let parsed;
+  try {
+    parsed = typeof rawBodyContent === 'string' ? JSON.parse(rawBodyContent) : rawBodyContent;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (typeof parsed.title === 'string' && parsed.title.trim()) return parsed.title.trim();
+  for (const localeVal of Object.values(parsed)) {
+    if (localeVal && typeof localeVal === 'object' && !Array.isArray(localeVal)) {
+      if (typeof localeVal.title === 'string' && localeVal.title.trim()) {
+        return localeVal.title.trim();
+      }
+    }
+  }
   return null;
 }

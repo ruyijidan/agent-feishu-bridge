@@ -243,3 +243,118 @@ test('Gemini Topic Group: concurrent prefixed topics, titleBound sync, and auto-
   assert.equal(followCard.options?.replyTo, webCard.id);
   assert.equal(followCard.options?.replyInThread, true);
 });
+
+test('Gemini Topic Group with sendPost: opens clean post root, persists binding before in-thread @owner card, and preserves 🔧 binding', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-topic-post-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, 'bridge.json'),
+    JSON.stringify({ owner: { openId: 'ou_owner', chatId: 'dm' }, chats: {}, seen: {} })
+  );
+  const codex = new FakeCodex();
+  codex.routed.add('gdev:control');
+  const gdevEvents = [];
+  const boundTopics = [];
+  const posts = [];
+  const cards = [];
+  let seq = 0;
+  let topicPersistedBeforeCard = false;
+
+  const origCall = codex.call.bind(codex);
+  codex.call = async (method, params = {}) => {
+    if (method === 'gdev/events/poll') return { events: [...gdevEvents] };
+    if (method === 'gdev/events/ack') {
+      for (const id of params.eventIds || []) {
+        const idx = gdevEvents.findIndex(e => e.id === id);
+        if (idx >= 0) gdevEvents.splice(idx, 1);
+      }
+      return { remaining: gdevEvents.length };
+    }
+    if (method === 'gdev/bindTopic') {
+      boundTopics.push(params);
+      return { ok: true };
+    }
+    return origCall(method, params);
+  };
+
+  const bridge = new Bridge({
+    codex,
+    stateDir: dir,
+    secrets: ['TOP_SECRET_KEY'],
+    botId: 'ou_bot',
+    log: () => {},
+    send: async () => `msg_txt_${++seq}`,
+    sendPost: async (chat, post, uuid, options) => {
+      const id = `msg_post_${++seq}`;
+      posts.push({ id, chat, post, uuid, options });
+      return id;
+    },
+    sendCard: async (chat, card, uuid, options) => {
+      const id = `msg_card_${++seq}`;
+      const savedDisk = JSON.parse(fs.readFileSync(path.join(dir, 'bridge.json'), 'utf8'));
+      if (posts[0] && savedDisk.groupBindings?.grp_gemini?.topics?.[posts[0].id]?.convId === 'c_conv_001') {
+        topicPersistedBeforeCard = true;
+      }
+      cards.push({ id, chat, card, uuid, options });
+      return id;
+    },
+    patchCard: async () => {},
+  });
+
+  bridge.bindGroup({ chatId: 'grp_gemini', mode: 'topic', defaultThreadPrefix: 'gdev:' });
+
+  gdevEvents.push({
+    id: 'evt-post-1',
+    type: 'reply',
+    threadId: null,
+    convId: 'c_conv_001',
+    geminiTitle: '🔧 访问开发设备',
+    modelLabel: 'Carbon 高',
+    userPrompt: '### 检查 SSH 连通性',
+    answer: '### **通道结果**\n| 项目 | 状态 |\n| --- | --- |\n| `ssh` | **已连通** TOP_SECRET_KEY |',
+  });
+
+  await bridge.pollGdevTopicEvents();
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].chat, 'grp_gemini');
+  assert.equal(posts[0].options, undefined);
+  assert.equal(posts[0].post.zh_cn.title, '访问开发设备');
+  assert.ok(JSON.stringify(posts[0].post).includes('🔧 '));
+
+  assert.equal(topicPersistedBeforeCard, true);
+  assert.equal(boundTopics.length, 1);
+  assert.equal(boundTopics[0].threadId, `gdev:${posts[0].id}`);
+  assert.equal(boundTopics[0].convId, 'c_conv_001');
+  assert.equal(boundTopics[0].geminiTitle, '🔧 访问开发设备');
+
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].options?.replyTo, posts[0].id);
+  assert.equal(cards[0].options?.replyInThread, true);
+  assert.equal(cards[0].card.header.title.content, '访问开发设备');
+  assert.ok(cards[0].card.body.elements[0].content.includes('<at id="ou_owner"></at>'));
+  assert.ok(cards[0].card.body.elements.at(-1).content.includes('🔧 '));
+
+  const summary = cards[0].card.config?.summary?.content || '';
+  assert.ok(summary.startsWith('通道结果 项目 状态 ssh 已连通'));
+  assert.ok(!summary.includes('TOP_SECRET_KEY'));
+  assert.ok(!summary.includes('###'));
+  assert.ok(!summary.includes('|'));
+
+  // Follow-up reply for same convId routes in-thread to posts[0].id without opening a new post
+  gdevEvents.push({
+    id: 'evt-post-2',
+    type: 'reply',
+    threadId: null,
+    convId: 'c_conv_001',
+    geminiTitle: '🔧 访问开发设备',
+    modelLabel: 'Carbon 高',
+    userPrompt: '继续检查磁盘',
+    answer: '磁盘剩余空间充足。',
+  });
+  await bridge.pollGdevTopicEvents();
+  assert.equal(posts.length, 1);
+  assert.equal(cards.length, 2);
+  assert.equal(cards[1].options?.replyTo, posts[0].id);
+  assert.equal(cards[1].options?.replyInThread, true);
+});

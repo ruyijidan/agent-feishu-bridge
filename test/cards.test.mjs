@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Bridge } from '../src/bridge.mjs';
-import { buildTaskCard, extractCardHeaderTitle, normalizeFeishuMarkdown } from '../src/cards.mjs';
+import { buildTaskCard, buildTopicRootPost, extractCardHeaderTitle, extractPostTitle, normalizeFeishuMarkdown, summarizeCardBody } from '../src/cards.mjs';
 
 class FakeCodex extends EventEmitter {
   constructor() {
@@ -202,4 +202,83 @@ test('Card 2.0 attaches @owner mention on terminal/attention cards only and igno
 
   const badCard = buildTaskCard({ label: '任务', sessionId: 's1', status: 'completed', body: 'ok', mentionOpenId: 'ou_bad"><script>' }).card;
   assert.ok(!JSON.stringify(badCard).includes('<at id='));
+});
+
+test('Card 2.0 populates clean plain-text config.summary.content strictly from sanitized body', async t => {
+  const mdBody = [
+    '<at id="ou_abc123">张三</at>',
+    '### **服务连通性报告**',
+    '',
+    '| 项目 | 状态 |',
+    '| :--- | :--- |',
+    '| `ssh-tunnel` | **已连通**（延迟 1.2ms，含连续多行详细描述以确保超过六十个字符截断验证能够完整覆盖到位） |',
+  ].join('\n');
+
+  const { card } = buildTaskCard({
+    label: '🔧 部署巡检',
+    sessionId: 'b0318b6a',
+    status: 'completed',
+    body: mdBody,
+    promptPreview: '### 未脱敏提示词不应进入summary',
+    mentionOpenId: 'ou_abc123',
+  });
+
+  const summary = card.config?.summary?.content;
+  assert.equal(typeof summary, 'string');
+  assert.ok(summary.startsWith('服务连通性报告 项目 状态 ssh-tunnel 已连通'));
+  assert.ok(Array.from(summary).length <= 61);
+  assert.ok(summary.endsWith('…'));
+  for (const token of ['#', '**', '`', '|', '\n', '<at', '张三', '未脱敏提示词']) {
+    assert.ok(!summary.includes(token), `summary must not contain ${token}: ${summary}`);
+  }
+
+  // Verify Bridge redacts secrets before building summary
+  const { bridge, codex, cards, message } = setupCards(t);
+  await bridge.receive(message('检查密钥脱敏'));
+  const threadId = codex.calls.find(c => c.method === 'turn/start').params.threadId;
+  await bridge.onNotification({
+    method: 'item/completed',
+    params: { threadId, item: { type: 'agentMessage', phase: 'final_answer', text: '### **令牌结果**\n`SUPER_SECRET_TOKEN`' } },
+  });
+  await bridge.onNotification({
+    method: 'turn/completed',
+    params: { threadId, turn: { status: 'completed' } },
+  });
+  const finalSummary = cards.at(-1)?.card?.config?.summary?.content || '';
+  assert.ok(!finalSummary.includes('SUPER_SECRET_TOKEN'));
+});
+
+test('Topic mode strips brackets/ID and moves 🔧 + short sessionId to footer while DM keeps classic header', () => {
+  const topicCard = buildTaskCard({
+    label: '🔧 访问开发设备',
+    sessionId: 'b0318b6a',
+    status: 'completed',
+    body: 'SSH 免密通道已就绪。',
+    mentionOpenId: 'ou_abc123',
+    topicMode: true,
+  }).card;
+  assert.equal(topicCard.header.title.content, '访问开发设备');
+  assert.ok(topicCard.body.elements[0].content.includes('<at id="ou_abc123"></at>'));
+  const footer = topicCard.body.elements.at(-1).content;
+  assert.ok(footer.includes('🔧 b0318b6a'));
+
+  const dmCard = buildTaskCard({
+    label: '🔧 访问开发设备',
+    sessionId: 'b0318b6a',
+    status: 'completed',
+    body: 'SSH 免密通道已就绪。',
+  }).card;
+  assert.equal(dmCard.header.title.content, '【🔧 访问开发设备 · b0318b6a】');
+
+  const post = buildTopicRootPost({
+    label: '🔧 访问开发设备',
+    sessionId: 'b0318b6a',
+    promptPreview: '### **测试连接**',
+    modelLabel: 'Pro',
+  });
+  assert.equal(post.zh_cn.title, '访问开发设备');
+  assert.equal(extractPostTitle(JSON.stringify(post)), '访问开发设备');
+  assert.equal(extractPostTitle('{"title":"展开标题","content":[]}'), '展开标题');
+  assert.equal(extractPostTitle('not-json'), null);
+  assert.equal(summarizeCardBody('### **A** | `B`'), 'A B');
 });

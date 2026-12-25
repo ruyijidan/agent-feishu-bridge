@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { readJson, writePrivate, redact, splitText, workspace } from './config.mjs';
 import { detectSessions } from './remote-watches.mjs';
-import { MAX_CARD_BODY_BYTES, buildTaskCard } from './cards.mjs';
+import { MAX_CARD_BODY_BYTES, buildTaskCard, buildTopicRootPost, parseTopicLabel } from './cards.mjs';
 import { resolveHostAlias } from './ssh.mjs';
 
 export const HELP = `Codex 执行服务已连接，项目在开发服务器上执行。
@@ -41,8 +41,8 @@ export function extractText(message) {
 }
 
 export class Bridge {
-  constructor({ codex, send, sendCard = null, patchCard = null, stateDir, secrets = [], botId, log = console.log, location = '本机 Mac', executorId = 'default', executorLabel = '当前 Codex 执行端', resolveReply = null }) {
-    this.codex = codex; this.sendRaw = send; this.sendCardRaw = sendCard; this.patchCardRaw = patchCard; this.stateDir = stateDir; this.secrets = secrets; this.botId = botId; this.log = log;
+  constructor({ codex, send, sendCard = null, sendPost = null, patchCard = null, stateDir, secrets = [], botId, log = console.log, location = '本机 Mac', executorId = 'default', executorLabel = '当前 Codex 执行端', resolveReply = null }) {
+    this.codex = codex; this.sendRaw = send; this.sendCardRaw = sendCard; this.sendPostRaw = sendPost; this.patchCardRaw = patchCard; this.stateDir = stateDir; this.secrets = secrets; this.botId = botId; this.log = log;
     this.lastChatMessageId = new Map(); this.nativeProgressCards = new Map();
     this.resolveReply = resolveReply;
     this.location = location; this.executorId = executorId; this.executorLabel = executorLabel;
@@ -80,6 +80,9 @@ export class Bridge {
   safe(text) { return redact(text, [...this.secrets, this.pairing?.code]); }
   save() { writePrivate(this.file, this.state); }
   streamKey(chat, replyTo) { return replyTo ? `${chat}:${replyTo}` : chat; }
+  isTopicGroup(chatId) {
+    return Boolean(chatId && this.groupBindings?.[chatId]?.mode === 'topic');
+  }
   deliveryTarget(run) {
     return {
       chat: run.replyChat || run.chat,
@@ -215,6 +218,27 @@ export class Bridge {
     next.finally(() => { if (this.sendQueues.get(chat) === next) this.sendQueues.delete(chat); }).catch(() => {});
     return next;
   }
+  sendPost(chat, post, deliveryId, sessionId, options = null) {
+    if (!this.sendPostRaw) return Promise.resolve(null);
+    const previous = this.sendQueues.get(chat) || Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      const uuid = deliveryId ? crypto.createHash('sha256').update(`${deliveryId}:post`).digest('hex').slice(0, 32) : undefined;
+      const result = options?.replyTo
+        ? await this.sendPostRaw(chat, post, uuid, options)
+        : await this.sendPostRaw(chat, post, uuid);
+      const messageId = typeof result === 'string' ? result : result?.messageId;
+      if (messageId) this.lastChatMessageId.set(this.streamKey(chat, options?.replyTo), messageId);
+      if (messageId && sessionId) {
+        (this.state.messageRoutes ||= {})[messageId] = { chat, sessionId, at: Date.now() };
+        this.state.messageRoutes = Object.fromEntries(Object.entries(this.state.messageRoutes).filter(([, r]) => Date.now() - r.at < 7 * 86400000).slice(-4000));
+        this.save();
+      }
+      return messageId || null;
+    });
+    this.sendQueues.set(chat, next);
+    next.finally(() => { if (this.sendQueues.get(chat) === next) this.sendQueues.delete(chat); }).catch(() => {});
+    return next;
+  }
   patchCard(chat, messageId, card) {
     if (!this.patchCardRaw || !messageId) return Promise.resolve();
     const previous = this.sendQueues.get(chat) || Promise.resolve();
@@ -231,13 +255,18 @@ export class Bridge {
   }
   async sendRun(run, text, deliveryId) {
     const target = this.deliveryTarget(run);
-    const message = `【${this.label(run)} · ${run.sessionId || 'default'}】\n${text}`;
+    const topicMode = this.isTopicGroup(target.chat);
+    const header = topicMode
+      ? parseTopicLabel(this.label(run)).cleanLabel
+      : `【${this.label(run)} · ${run.sessionId || 'default'}】`;
+    const message = `${header}\n${text}`;
     await this.send(target.chat, message, deliveryId, run.sessionId, target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null);
     this.recordTerminalEvent(run, text);
   }
   async upsertProgressCard(run, summary, { forceNew = false, deliveryId = undefined } = {}) {
     if (!this.sendCardRaw) return this.sendRun(run, summary, deliveryId);
     const target = this.deliveryTarget(run);
+    const topicMode = this.isTopicGroup(target.chat);
     this.recordTerminalEvent(run, summary);
     const elapsedMs = run.started ? Math.max(0, Date.now() - run.started) : 0;
     const { card } = buildTaskCard({
@@ -248,6 +277,7 @@ export class Bridge {
       elapsedMs,
       tools: run.tools || 0,
       promptPreview: this.safe(run.promptPreview || ''),
+      topicMode,
     });
     if (!forceNew && run.statusCardId && this.patchCardRaw) {
       await this.patchCard(target.chat, run.statusCardId, card);
@@ -275,6 +305,7 @@ export class Bridge {
     this.recordTerminalEvent(run, finalBody);
 
     const target = this.deliveryTarget(run);
+    const topicMode = this.isTopicGroup(target.chat);
     const opts = target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null;
     const elapsedMs = run.started ? Math.max(1000, Date.now() - run.started) : 0;
     const cardId = run.statusCardId;
@@ -292,6 +323,7 @@ export class Bridge {
         elapsedMs,
         tools: run.tools || 0,
         promptPreview: this.safe(run.promptPreview || ''),
+        topicMode,
       });
       await this.patchCard(target.chat, cardId, card);
       return;
@@ -311,6 +343,7 @@ export class Bridge {
         elapsedMs,
         tools: run.tools || 0,
         promptPreview: this.safe(run.promptPreview || ''),
+        topicMode,
       });
       await this.patchCard(target.chat, cardId, compactCard);
     }
@@ -327,12 +360,16 @@ export class Bridge {
       tools: run.tools || 0,
       promptPreview: this.safe(run.promptPreview || ''),
       mentionOpenId: groupMention,
+      topicMode,
     });
     await this.sendCard(target.chat, finalCard, deliveryId, run.sessionId, opts);
     if (truncated) {
+      const fullHeader = topicMode
+        ? `${parseTopicLabel(this.label(run)).cleanLabel}（完整输出）`
+        : `【${this.label(run)} · ${run.sessionId || 'default'}】（完整输出）`;
       await this.send(
         target.chat,
-        `【${this.label(run)} · ${run.sessionId || 'default'}】（完整输出）\n${finalBody}`,
+        `${fullHeader}\n${finalBody}`,
         deliveryId ? `${deliveryId}:full` : undefined,
         run.sessionId,
         opts
@@ -414,7 +451,8 @@ export class Bridge {
     const title = String(ev.geminiTitle || 'Gemini 对话').trim().slice(0, 60);
     const bodyText = this.safe(ev.answer || '').trim() || '任务已完成。';
     const cardStatus = ev.type === 'attention' ? 'attention' : 'completed';
-    const modelNote = ev.modelLabel ? `模型：${ev.modelLabel}` : '';
+    const safeModelLabel = ev.modelLabel ? this.safe(ev.modelLabel) : '';
+    const modelNote = safeModelLabel ? `模型：${safeModelLabel}` : '';
     const promptPreview = this.safe(ev.userPrompt || '');
     binding.topics ||= {};
 
@@ -442,6 +480,7 @@ export class Bridge {
     if (matchedRootId && matchedSession) {
       const opts = { replyTo: matchedRootId, replyInThread: true };
       const label = matchedSession.name || title;
+      const { cleanLabel } = parseTopicLabel(label);
       if (this.sendCardRaw) {
         const { card, truncated } = buildTaskCard({
           label,
@@ -451,19 +490,30 @@ export class Bridge {
           promptPreview,
           note: modelNote ? `${modelNote} · 直接在本话题回复即可续聊` : '直接在本话题回复即可续聊',
           mentionOpenId: this.state.owner?.openId || '',
+          topicMode: true,
         });
         await this.sendCard(groupChat, card, `gdev-evt:${ev.id}`, matchedSession.id, opts);
         if (truncated) {
-          await this.send(groupChat, `【${label} · ${matchedSession.id}】（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, matchedSession.id, opts);
+          await this.send(groupChat, `${cleanLabel}（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, matchedSession.id, opts);
         }
       } else {
-        await this.send(groupChat, `【${label} · ${matchedSession.id}】\n${bodyText}`, `gdev-evt:${ev.id}`, matchedSession.id, opts);
+        await this.send(groupChat, `${cleanLabel}\n${bodyText}`, `gdev-evt:${ev.id}`, matchedSession.id, opts);
       }
       this.log('gdev_topic_event_delivered', { chat: groupChat, rootId: matchedRootId, sessionId: matchedSession.id, eventId: ev.id, createdTopic: false });
       return;
     }
 
     const session = this.createUniqueSession(groupChat, title, { select: false });
+    const { cleanLabel } = parseTopicLabel(title);
+    const persistNewTopic = async rootId => {
+      if (!rootId) return;
+      const newThreadId = `${prefix}${rootId}`;
+      session.threadId = newThreadId;
+      binding.topics[rootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title, ...(ev.convId ? { convId: ev.convId } : {}) };
+      this.save();
+      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, convId: ev.convId || '', geminiTitle: title }, 8000).catch(() => {});
+    };
+
     let newRootId = null;
     let truncated = false;
     if (this.sendCardRaw) {
@@ -475,23 +525,36 @@ export class Bridge {
         promptPreview,
         note: modelNote ? `${modelNote} · 来自网页/App，已自动建独立话题，点进本话题回复即可续聊` : '来自网页/App，已自动建独立话题，点进本话题回复即可续聊',
         mentionOpenId: this.state.owner?.openId || '',
+        topicMode: true,
       });
       truncated = built.truncated;
-      newRootId = await this.sendCard(groupChat, built.card, `gdev-evt:${ev.id}`, session.id, null);
+      if (this.sendPostRaw) {
+        const rootPost = buildTopicRootPost({
+          label: title,
+          sessionId: session.id,
+          promptPreview,
+          modelLabel: safeModelLabel,
+        });
+        newRootId = await this.sendPost(groupChat, rootPost, `gdev-evt:${ev.id}:root`, session.id, null);
+        if (newRootId) {
+          await persistNewTopic(newRootId);
+          await this.sendCard(groupChat, built.card, `gdev-evt:${ev.id}`, session.id, { replyTo: newRootId, replyInThread: true });
+        } else {
+          newRootId = await this.sendCard(groupChat, built.card, `gdev-evt:${ev.id}`, session.id, null);
+          await persistNewTopic(newRootId);
+        }
+      } else {
+        newRootId = await this.sendCard(groupChat, built.card, `gdev-evt:${ev.id}`, session.id, null);
+        await persistNewTopic(newRootId);
+      }
     } else {
-      const ids = await this.send(groupChat, `【${title} · ${session.id}】\n${bodyText}`, `gdev-evt:${ev.id}`, session.id, null);
+      const ids = await this.send(groupChat, `${cleanLabel}\n${bodyText}`, `gdev-evt:${ev.id}`, session.id, null);
       newRootId = Array.isArray(ids) ? ids[0] : null;
+      await persistNewTopic(newRootId);
     }
 
-    if (newRootId) {
-      const newThreadId = `${prefix}${newRootId}`;
-      session.threadId = newThreadId;
-      binding.topics[newRootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title, ...(ev.convId ? { convId: ev.convId } : {}) };
-      this.save();
-      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, convId: ev.convId || '', geminiTitle: title }, 8000).catch(() => {});
-      if (truncated) {
-        await this.send(groupChat, `【${title} · ${session.id}】（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, session.id, { replyTo: newRootId, replyInThread: true });
-      }
+    if (newRootId && truncated) {
+      await this.send(groupChat, `${cleanLabel}（完整输出）\n${bodyText}`, `gdev-evt:${ev.id}:full`, session.id, { replyTo: newRootId, replyInThread: true });
     }
     this.log('gdev_topic_event_delivered', { chat: groupChat, rootId: newRootId, sessionId: session.id, eventId: ev.id, createdTopic: true });
   }
@@ -1332,8 +1395,9 @@ export class Bridge {
     if (this.sendCardRaw) {
       this.recordTerminalEvent(run, qText);
       const target = this.deliveryTarget(run);
+      const topicMode = this.isTopicGroup(target.chat);
       const opts = target.replyTo ? { replyTo: target.replyTo, replyInThread: target.replyInThread } : null;
-      const { card } = buildTaskCard({ label: this.label(run), sessionId: run.sessionId || 'default', status: 'attention', body: this.safe(qText), mentionOpenId: this.groupBindings?.[target.chat] ? (this.state.owner?.openId || '') : '' });
+      const { card } = buildTaskCard({ label: this.label(run), sessionId: run.sessionId || 'default', status: 'attention', body: this.safe(qText), mentionOpenId: this.groupBindings?.[target.chat] ? (this.state.owner?.openId || '') : '', topicMode });
       await this.sendCard(target.chat, card, undefined, run.sessionId, opts);
     } else {
       await this.sendRun(run, qText);
