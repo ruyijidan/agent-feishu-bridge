@@ -5,6 +5,20 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import {
+  DEFAULT_GOAL_MODEL,
+  DEFAULT_GOAL_THINKING,
+  buildGoalContinuePrompt,
+  buildGoalInitialPrompt,
+  createGoalRecord,
+  evaluateGoalTurn,
+  formatGoalStatusList,
+  needsCarbonSwitch,
+  parseGoalCommand,
+  resumeGoalRecord,
+  runGoalCheckCommand,
+  stripGoalMarkers,
+} from './goal-engine.mjs';
 
 process.umask(0o077);
 
@@ -219,42 +233,6 @@ function formatDurationShort(ms) {
   return s ? `${m}m${s}s` : `${m}m`;
 }
 
-function parseGoalCommand(rawArg) {
-  let rest = String(rawArg || '').trim();
-  let maxRounds = 10;
-  const maxMatch = rest.match(/^(?:--max|-m|--rounds)\s+(\d+)\s+([\s\S]+)$/);
-  if (maxMatch) {
-    maxRounds = Math.max(1, Math.min(30, Number(maxMatch[1]) || 10));
-    rest = maxMatch[2].trim();
-  }
-  return { maxRounds, goalText: rest };
-}
-
-function buildGoalRoundPrompt(goalText, round, maxRounds) {
-  if (round === 1) {
-    return [
-      `[Goal 自主推进模式 · 第 1/${maxRounds} 轮]`,
-      `目标：${goalText}`,
-      '',
-      '请严格遵循以下执行规则：',
-      '1. 直接调用工具自主推进、修改、测试与验证，不要只给计划就停下；',
-      '2. 每完成阶段性工作必须亲自运行命令验证实际效果；',
-      '3. 当且仅当目标已全部达成且验收通过时，在回复末尾单独一行输出：GOAL_DONE',
-      '4. 若遇到缺少权限、外部故障或必须由人决策的阻塞，在回复末尾单独一行输出：GOAL_BLOCKED: <阻塞原因>',
-      '5. 若本轮仅完成部分进度，正常总结进展与下一步即可，系统会自动发起下一轮继续推进。',
-    ].join('\n');
-  }
-  return [
-    `[Goal 自主推进模式 · 第 ${round}/${maxRounds} 轮自动续跑]`,
-    `原始目标：${goalText}`,
-    '',
-    '请接着上一轮的进展继续推进未完成部分，并亲自运行命令验证结果。',
-    '- 若目标已全部达成且验收通过，请在回复末尾单独一行输出：GOAL_DONE',
-    '- 若遇无法自行解决的阻塞，请在回复末尾单独一行输出：GOAL_BLOCKED: <阻塞原因>',
-    '- 否则继续执行并汇报本轮进展。',
-  ].join('\n');
-}
-
 function runAxAsync(args, { stdinText = null, timeoutMs = 12000 } = {}) {
   return new Promise(resolve => {
     let stdout = '';
@@ -453,6 +431,7 @@ function loadTopicsStore() {
     recentDeliveredHashes: {},
     turnsByThread: {},
     pendingEvents: [],
+    activeGoals: {}, // convId || threadId || title -> GoalRecord
   };
   try {
     if (fs.existsSync(topicsFile)) {
@@ -472,6 +451,7 @@ function loadTopicsStore() {
         recentDeliveredHashes: parsed.recentDeliveredHashes && typeof parsed.recentDeliveredHashes === 'object' ? parsed.recentDeliveredHashes : {},
         turnsByThread: parsed.turnsByThread && typeof parsed.turnsByThread === 'object' ? parsed.turnsByThread : {},
         pendingEvents: Array.isArray(parsed.pendingEvents) ? parsed.pendingEvents : [],
+        activeGoals: parsed.activeGoals && typeof parsed.activeGoals === 'object' ? parsed.activeGoals : {},
       };
     }
   } catch {}
@@ -518,6 +498,97 @@ function wasRecentlyDelivered(hash) {
 
 function chatKey(convId, title) {
   return String(convId || title || '').trim();
+}
+
+function goalStorageKey(goal) {
+  return chatKey(goal?.convId, goal?.geminiTitle) || String(goal?.threadId || goal?.id || '').trim();
+}
+
+function findPersistedGoal({ convId = '', title = '', threadId = '' } = {}, prefix = DEFAULT_MCP_PREFIX) {
+  const entries = Object.values(store.activeGoals || {});
+  if (convId) {
+    const byConv = entries.find(g => g && g.convId && g.convId === convId);
+    if (byConv) return byConv;
+  }
+  if (threadId && isTopicThread(threadId)) {
+    const byThread = entries.find(g => g && g.threadId === threadId);
+    if (byThread) return byThread;
+  }
+  if (title) {
+    const byTitle = entries.find(g => g && g.geminiTitle && titlesMatch(g.geminiTitle, title, prefix));
+    if (byTitle) return byTitle;
+  }
+  return null;
+}
+
+function upsertPersistedGoal(goal) {
+  if (!goal || !goal.goalText) return;
+  store.activeGoals ||= {};
+  for (const [k, existing] of Object.entries(store.activeGoals)) {
+    if (!existing) {
+      delete store.activeGoals[k];
+      continue;
+    }
+    const sameId = goal.id && existing.id === goal.id;
+    const sameConv = goal.convId && existing.convId && existing.convId === goal.convId;
+    const sameThread = goal.threadId && isTopicThread(goal.threadId) && existing.threadId === goal.threadId;
+    if (sameId || sameConv || sameThread) {
+      delete store.activeGoals[k];
+    }
+  }
+  const key = goalStorageKey(goal);
+  if (key) {
+    store.activeGoals[key] = goal;
+    saveStore();
+  }
+}
+
+function removePersistedGoal(lookup = {}) {
+  if (!store.activeGoals) return false;
+  let removed = false;
+  for (const [k, existing] of Object.entries(store.activeGoals)) {
+    if (!existing) {
+      delete store.activeGoals[k];
+      continue;
+    }
+    const hit =
+      (lookup.id && existing.id === lookup.id) ||
+      (lookup.convId && existing.convId && existing.convId === lookup.convId) ||
+      (lookup.threadId && isTopicThread(lookup.threadId) && existing.threadId === lookup.threadId) ||
+      (lookup.geminiTitle && existing.geminiTitle && titlesMatch(existing.geminiTitle, lookup.geminiTitle, DEFAULT_MCP_PREFIX));
+    if (hit) {
+      delete store.activeGoals[k];
+      removed = true;
+    }
+  }
+  if (removed) saveStore();
+  return removed;
+}
+
+function listAllActiveGoals() {
+  const byId = new Map();
+  for (const g of Object.values(store.activeGoals || {})) {
+    if (g && g.status && g.status !== 'done' && g.status !== 'stopped') {
+      byId.set(g.id || goalStorageKey(g), g);
+    }
+  }
+  for (const r of inFlightRuns.values()) {
+    if (r?.goal && r.goal.status !== 'done' && r.goal.status !== 'stopped') {
+      byId.set(r.goal.id || goalStorageKey(r.goal), {
+        ...r.goal,
+        convId: r.convId || r.goal.convId,
+        geminiTitle: r.geminiTitle || r.goal.geminiTitle,
+      });
+    }
+  }
+  return [...byId.values()].sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+}
+
+function countToolsForTurn(sinceMs, prefs) {
+  if (prefs?.noMention || !prefs?.server || !auditLogFile || !fs.existsSync(auditLogFile)) {
+    return null;
+  }
+  return readRecentMcpEvents(sinceMs - 1000, { includeList: false }).length;
 }
 
 function findBoundThread({ convId = '', title = '' } = {}, prefix = DEFAULT_MCP_PREFIX) {
@@ -679,8 +750,14 @@ function formatSidebarList(sb, prefs, { currentThreadId = null, mcpOnly = false 
     if (!hasMcpPrefix(it.title, prefs.mcpPrefix) && isSidebarItemMcp(it, prefs)) tags.push('MCP');
     if (activeClean && it.title === activeClean) tags.push('桌面当前');
     const liveRun = findRunForChat(it.conv_id, it.title);
-    if (liveRun?.goal) tags.push(`🎯 Goal ${liveRun.goal.round}/${liveRun.goal.maxRounds}`);
-    else if (liveRun) tags.push('飞书执行中');
+    const persistedGoal = findPersistedGoal({ convId: it.conv_id, title: it.title }, prefs.mcpPrefix);
+    if (liveRun?.goal) {
+      tags.push(liveRun.goal.status === 'reviewing' ? '🎯 Goal·终验中' : '🎯 Goal');
+    } else if (liveRun) {
+      tags.push('飞书执行中');
+    } else if (persistedGoal) {
+      tags.push(persistedGoal.status === 'waiting_user' ? '⏸ Goal·待回复' : '🎯 Goal');
+    }
     if (it.status && it.status !== 'idle') {
       const statusMap = { running: '进行中', needs_attention: '待授权', completed: '已完成' };
       tags.push(statusMap[it.status] || it.status);
@@ -729,8 +806,8 @@ async function formatStatus(prefs, threadId) {
     `- 单轮超时上限：${prefs.timeoutSec || DEFAULT_TIMEOUT_SEC}s`,
     '',
     '可用命令：',
-    '- /goal [--max N] <目标>：开启多轮自主推进模式（默认最多 10 轮，0 额外 token，发 `停止` 可随时中断）',
-    '- /goal status：查看当前运行中的 Goal 进度',
+    '- /goal [--check "<命令>"] [--no-review] [--keep-model] [--max N] <目标>：Goal v2 自闭环模式（默认自动切 Carbon 中、单轮端到端推进 + 终验自审 + 智能刹车防空转）',
+    '- /goal status | /goal stop | /goal resume：查看、停止或恢复 Goal（暂停时直接回复话题即可自动续跑）',
     '- /glist [mcp]（同 /gsessions）：列出原生 Gemini.app 会话与话题绑定状态',
     '- /gnew <任务>：在 Gemini.app 新开独立对话，完成后自动以纯标题建新话题（不覆盖当前话题）',
     '- /resume <编号|标题>：将本话题绑定到指定的已有对话',
@@ -750,6 +827,7 @@ const inFlightRuns = new Map();
 const bgRunningByKey = new Map(); // key (convId || title) -> { convId, title, addedAt, lastPeekAt }
 const attentionAlerted = new Map(); // key -> timestampMs
 const autoApproveState = new Map(); // key -> { lastAt, count }
+const goalPollAt = new Map(); // goalId -> timestampMs
 let monitorRunning = false;
 let consecutiveAxErrors = 0;
 
@@ -790,7 +868,7 @@ function completeFeishuRun(run, status, text, errorMessage = null, opts = {}) {
         convId: run.convId || '',
         geminiTitle: run.geminiTitle || '',
         modelLabel: run.modelLabel || '',
-        userPrompt: run.goal ? `/goal ${compactOneLine(run.goal.text, 100)}` : '',
+        userPrompt: run.goal ? `/goal ${compactOneLine(run.goal.goalText || run.goal.text, 100)}` : '',
         answer: answerText,
         replyHash: sha256Short(answerText),
         createdAt: Date.now(),
@@ -1201,6 +1279,9 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
       if (prefs.thinking && prefs.mode !== 'auto') mArgs.push('--thinking', prefs.thinking);
       const sm = await runAxAsync(mArgs, { timeoutMs: 15000 });
       if (sm.ok) modelLabel = cleanModelDesc(sm.model_desc) || modelLabel;
+    } else if (run.goal && !run.goal.keepModel && needsCarbonSwitch(modelLabel)) {
+      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING], { timeoutMs: 15000 });
+      if (sm.ok) modelLabel = cleanModelDesc(sm.model_desc) || modelLabel;
     }
 
     const isFirstTurn = shouldCreateNew || beforeAssistantCount === 0;
@@ -1282,6 +1363,256 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
   });
 }
 
+async function applyGoalDecision({
+  run = null,
+  goal,
+  decision,
+  replyText,
+  replyHash,
+  assistCount,
+  totalRows,
+  convId = '',
+  finalTitle = '',
+  modelLabel = '',
+  prefs,
+  toolsThisTurn = null,
+  pendingSteers = [],
+  restoreConvId = '',
+  restoreTitle = '',
+  boundThreadId = '',
+  rawUserPrompt = '',
+}) {
+  const cleanBody = stripGoalMarkers(replyText);
+  const resolvedConvId = convId || run?.convId || goal.convId || '';
+  const resolvedTitle = finalTitle || run?.geminiTitle || goal.geminiTitle || '';
+  const syncedGoal = {
+    ...decision.nextGoal,
+    convId: resolvedConvId,
+    geminiTitle: resolvedTitle,
+    threadId: (run && isTopicThread(run.threadId) ? run.threadId : (boundThreadId || goal.threadId || '')),
+  };
+
+  const deliverFinal = (finalText) => {
+    if (run) {
+      run.goal = syncedGoal;
+      completeFeishuRun(run, 'completed', finalText);
+      return true;
+    }
+    const now = Date.now();
+    enqueueNativeEvent({
+      id: `gdev-goal-${now}-${randomBytes(3).toString('hex')}`,
+      type: 'reply',
+      threadId: boundThreadId,
+      convId: resolvedConvId,
+      geminiTitle: resolvedTitle,
+      modelLabel,
+      userPrompt: `/goal ${compactOneLine(syncedGoal.goalText, 100)}`,
+      answer: finalText,
+      replyHash: sha256Short(finalText),
+      createdAt: now,
+    });
+    return true;
+  };
+
+  if (decision.action === 'complete_done') {
+    removePersistedGoal(syncedGoal);
+    return deliverFinal(`${decision.banner}\n\n${cleanBody}`);
+  }
+
+  if (decision.action === 'pause_waiting_user') {
+    upsertPersistedGoal(syncedGoal);
+    return deliverFinal(`${decision.banner}\n\n${cleanBody}`);
+  }
+
+  // Record intermediate round hash so native watcher never double-posts it
+  recordDeliveredHash(replyText);
+  saveStore();
+
+  if (decision.action === 'run_check') {
+    upsertPersistedGoal(syncedGoal);
+    let activeRun = run;
+    if (!activeRun) {
+      const nativeKey = chatKey(resolvedConvId, resolvedTitle) || syncedGoal.id;
+      const nativeTid = `native-goal:${nativeKey}`;
+      activeRun = {
+        id: randomUUID(),
+        threadId: nativeTid,
+        isNativeGoal: true,
+        prompt: rawUserPrompt || `/goal ${syncedGoal.goalText}`,
+        startedAtMs: Date.now(),
+        interrupted: false,
+        child: null,
+        checkChild: null,
+        detailTimer: null,
+        backend: 'app',
+        convId: resolvedConvId,
+        geminiTitle: resolvedTitle,
+        modelLabel,
+        isMcpRun: true,
+        beforeAssistantCount: assistCount,
+        beforeTotalRows: totalRows,
+        beforeLastHash: replyHash,
+        sawGenerating: false,
+        idleConfirmTicks: 0,
+        seenToolCount: 0,
+        lastCheckedAt: Date.now(),
+        goal: syncedGoal,
+      };
+      inFlightRuns.set(nativeTid, activeRun);
+    } else {
+      activeRun.goal = syncedGoal;
+    }
+    activeRun.checkingGoal = true;
+    if (!activeRun.isNativeGoal) {
+      emitProgressForRun(activeRun, prefs, decision.progressText);
+    }
+
+    // Run deterministic --check outside uiLock so other topics never block!
+    void (async () => {
+      try {
+        const checkResult = await runGoalCheckCommand(syncedGoal.checkCmd, cwd, {
+          onSpawn: child => { activeRun.checkChild = child; },
+        });
+        activeRun.checkChild = null;
+        if (activeRun.interrupted || inFlightRuns.get(activeRun.threadId) !== activeRun) {
+          activeRun.checkingGoal = false;
+          return;
+        }
+        const postDecision = evaluateGoalTurn(activeRun.goal, {
+          replyText,
+          toolsThisTurn,
+          modelLabel,
+          checkResult,
+          pendingSteers,
+          now: Date.now(),
+        });
+        await withUiLock(async () => {
+          if (activeRun.interrupted || inFlightRuns.get(activeRun.threadId) !== activeRun) {
+            activeRun.checkingGoal = false;
+            return;
+          }
+          activeRun.checkingGoal = false;
+          await applyGoalDecision({
+            run: activeRun,
+            goal: activeRun.goal,
+            decision: postDecision,
+            replyText,
+            replyHash,
+            assistCount,
+            totalRows,
+            convId: activeRun.convId || resolvedConvId,
+            finalTitle: activeRun.geminiTitle || resolvedTitle,
+            modelLabel,
+            prefs: loadPrefs(),
+            toolsThisTurn,
+            pendingSteers: [],
+            restoreConvId: '',
+            restoreTitle: '',
+            boundThreadId,
+            rawUserPrompt,
+          });
+        });
+      } catch (err) {
+        activeRun.checkingGoal = false;
+        activeRun.checkChild = null;
+        if (!activeRun.interrupted && inFlightRuns.get(activeRun.threadId) === activeRun) {
+          const errGoal = { ...activeRun.goal, status: 'waiting_user', lastBlocker: `验收命令异常：${err.message}`, updatedAtMs: Date.now() };
+          upsertPersistedGoal(errGoal);
+          activeRun.goal = errGoal;
+          completeFeishuRun(activeRun, 'completed', `⚠️ **Goal 验收命令执行异常**：${err.message}\n\n${cleanBody}`);
+        }
+      }
+    })();
+    return false;
+  }
+
+  // Remaining actions: switch_and_retry | start_review | continue_fix_check | continue_silent
+  upsertPersistedGoal(syncedGoal);
+  if (run) {
+    run.goal = syncedGoal;
+    if (!run.isNativeGoal && decision.progressText) {
+      emitProgressForRun(run, prefs, decision.progressText);
+    }
+  }
+
+  const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+  if (resolvedTitle && !titlesMatch(curWin, resolvedTitle, prefs.mcpPrefix)) {
+    const sel = await selectChatAndVerify({ convId: resolvedConvId, title: resolvedTitle }, prefs, { maxAttempts: 2 });
+    if (!sel.ok) {
+      const paused = { ...syncedGoal, status: 'waiting_user', lastBlocker: `切换目标对话失败（${sel.error}）`, updatedAtMs: Date.now() };
+      upsertPersistedGoal(paused);
+      return deliverFinal(`⚠️ **Goal 自动续跑切换对话失败（${sel.error}）**，已暂停等待回复继续：\n\n${cleanBody}`);
+    }
+    await sleep(250);
+  }
+
+  let effectiveModel = modelLabel;
+  if (decision.switchModel) {
+    const mArgs = ['set-model', '--model', decision.switchModel.model];
+    if (decision.switchModel.thinking) mArgs.push('--thinking', decision.switchModel.thinking);
+    const sm = await runAxAsync(mArgs, { timeoutMs: 15000 });
+    if (sm.ok) effectiveModel = cleanModelDesc(sm.model_desc) || effectiveModel;
+  }
+
+  const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: decision.nextPrompt, timeoutMs: 18000 });
+
+  if (restoreConvId && restoreConvId !== resolvedConvId) {
+    await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+  } else if (!restoreConvId && restoreTitle && resolvedTitle && !titlesMatch(restoreTitle, resolvedTitle, prefs.mcpPrefix)) {
+    await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+  }
+
+  if (!sendRes?.ok) {
+    const reason = sendRes?.blocked_by || sendRes?.error || 'send_failed';
+    const paused = { ...syncedGoal, status: 'waiting_user', lastBlocker: `续发失败（${reason}）`, updatedAtMs: Date.now() };
+    upsertPersistedGoal(paused);
+    return deliverFinal(`⚠️ **Goal 自动续发失败（${reason}）**，已暂停等待回复继续：\n\n${cleanBody}`);
+  }
+
+  if (run) {
+    run.startedAtMs = Date.now();
+    run.beforeAssistantCount = assistCount;
+    run.beforeTotalRows = totalRows;
+    run.beforeLastHash = replyHash;
+    run.sawGenerating = Boolean(sendRes.is_generating);
+    run.idleConfirmTicks = 0;
+    run.seenToolCount = 0;
+    run.lastCheckedAt = Date.now();
+    run.modelLabel = effectiveModel;
+    run.goal = syncedGoal;
+    return false;
+  }
+
+  const nativeKey = chatKey(resolvedConvId, resolvedTitle) || syncedGoal.id;
+  const nativeTid = `native-goal:${nativeKey}`;
+  const nativeRun = {
+    id: randomUUID(),
+    threadId: nativeTid,
+    isNativeGoal: true,
+    prompt: rawUserPrompt || `/goal ${syncedGoal.goalText}`,
+    startedAtMs: Date.now(),
+    interrupted: false,
+    child: null,
+    checkChild: null,
+    detailTimer: null,
+    backend: 'app',
+    convId: resolvedConvId,
+    geminiTitle: resolvedTitle,
+    modelLabel: effectiveModel,
+    isMcpRun: true,
+    beforeAssistantCount: assistCount,
+    beforeTotalRows: totalRows,
+    beforeLastHash: replyHash,
+    sawGenerating: Boolean(sendRes.is_generating),
+    idleConfirmTicks: 0,
+    seenToolCount: 0,
+    lastCheckedAt: Date.now(),
+    goal: syncedGoal,
+  };
+  inFlightRuns.set(nativeTid, nativeRun);
+  return false;
+}
+
 async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = [], restoreConvId = '', restoreTitle = '' } = {}) {
   const winTitle = stripGeminiWindowTitle(insp.window_title);
   if (run.convId && run.geminiTitle && winTitle && !titlesMatch(winTitle, run.geminiTitle, prefs.mcpPrefix)) {
@@ -1347,6 +1678,10 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
     }
     const freshInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
     if (freshInsp?.ok && freshInsp.is_generating) return false;
+    if (run.goal && !run.goal.keepModel && needsCarbonSwitch(cleanModelDesc(freshInsp?.model_desc || insp?.model_desc) || run.modelLabel)) {
+      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING], { timeoutMs: 15000 });
+      if (sm.ok) run.modelLabel = cleanModelDesc(sm.model_desc) || run.modelLabel;
+    }
     const queuedText = run.queuedPrompt;
     const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: queuedText, timeoutMs: 18000 });
     if (restoreConvId && restoreConvId !== run.convId) {
@@ -1371,7 +1706,7 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
     run.idleConfirmTicks = 0;
     run.seenToolCount = 0;
     run.lastCheckedAt = Date.now();
-    const goalPrefix = run.goal ? `🎯 Goal 模式（第 ${run.goal.round}/${run.goal.maxRounds} 轮） · ` : '';
+    const goalPrefix = run.goal ? '🎯 Goal v2 自闭环模式 · ' : '';
     emitProgressForRun(run, prefs, `✅ 上一轮已结束，${goalPrefix}已自动发送排队指令到「${latestTitle || 'Gemini.app'}」，云端执行中…`);
     return false;
   }
@@ -1418,79 +1753,37 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
 
   recordChatBaseline({ convId: run.convId, title: finalTitle }, insp, { isMcp: mcpTriggered });
 
-  // Goal mode multi-round continuation (pure local state machine, zero extra tokens!)
+  // Goal v2 self-closing state machine (zero extra API tokens, disk-persisted!)
   if (run.goal && !run.interrupted) {
-    const g = run.goal;
-    const isDone = /^\s*GOAL_DONE\b/m.test(replyText);
-    const blockedMatch = replyText.match(/^\s*GOAL_BLOCKED(?::\s*(.*))?$/m);
-    const elapsedTotal = formatDurationShort(Date.now() - g.startedAtMs);
-
     const pendingSteers = Array.isArray(run.queuedSteers) && run.queuedSteers.length ? run.queuedSteers.splice(0) : [];
-    if (isDone && pendingSteers.length === 0) {
-      completeFeishuRun(run, 'completed', `✅ **Goal 已达成**（共 ${g.round}/${g.maxRounds} 轮 · 总耗时 ${elapsedTotal}）\n\n${replyText}`);
-      return true;
-    }
-    if (blockedMatch) {
-      const reason = (blockedMatch[1] || '').trim();
-      completeFeishuRun(run, 'completed', `⚠️ **Goal 已暂停（第 ${g.round}/${g.maxRounds} 轮遇到阻塞${reason ? `：${reason}` : ''}）**\n\n${replyText}`);
-      return true;
-    }
-    if (g.round >= g.maxRounds) {
-      completeFeishuRun(run, 'completed', `⏸ **Goal 已达上限轮数（${g.maxRounds}/${g.maxRounds} 轮 · 总耗时 ${elapsedTotal}）**，以下为最新一轮进展：\n\n${replyText}`);
-      return true;
-    }
-
-    // Record intermediate round hash so native watcher never double-posts it
-    recordDeliveredHash(replyText);
-    saveStore();
-
-    const prevRound = g.round;
-    g.round += 1;
-    g.history.push({ round: prevRound, snippet: compactOneLine(replyText, 120) });
-
-    emitProgressForRun(
+    const toolsThisTurn = countToolsForTurn(run.startedAtMs, prefs);
+    const liveModel = cleanModelDesc(insp.model_desc) || run.modelLabel || '';
+    const decision = evaluateGoalTurn(run.goal, {
+      replyText,
+      toolsThisTurn,
+      modelLabel: liveModel,
+      pendingSteers,
+      now: Date.now(),
+    });
+    return await applyGoalDecision({
       run,
+      goal: run.goal,
+      decision,
+      replyText,
+      replyHash,
+      assistCount,
+      totalRows,
+      convId: run.convId,
+      finalTitle,
+      modelLabel: liveModel,
       prefs,
-      `🔄 **Goal 自动续跑**：已完成第 ${prevRound}/${g.maxRounds} 轮，正在发起第 ${g.round}/${g.maxRounds} 轮…\n> 第 ${prevRound} 轮摘要：${compactOneLine(replyText, 140)}`
-    );
-
-    // Already inside monitorTick()'s uiLock — ensure target chat is selected, send next round directly (no deadlock!)
-    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-    if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
-      const sel = await selectChatAndVerify({ convId: run.convId, title: finalTitle }, prefs, { maxAttempts: 2 });
-      if (!sel.ok) {
-        completeFeishuRun(run, 'completed', `⚠️ Goal 第 ${g.round}/${g.maxRounds} 轮切换目标对话失败（${sel.error}），保留第 ${prevRound} 轮结果：\n\n${replyText}`);
-        return true;
-      }
-      await sleep(250);
-    }
-
-    const steerAppendix = pendingSteers.length ? `\n\n用户新补充要求：\n${pendingSteers.join('\n')}` : '';
-    const nextPrompt = buildGoalRoundPrompt(g.text, g.round, g.maxRounds) + steerAppendix;
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 18000 });
-
-    if (restoreConvId && restoreConvId !== run.convId) {
-      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-    } else if (!restoreConvId && restoreTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
-      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
-    }
-
-    if (!sendRes?.ok) {
-      const reason = sendRes?.blocked_by || sendRes?.error || 'send_failed';
-      completeFeishuRun(run, 'completed', `⚠️ Goal 第 ${g.round}/${g.maxRounds} 轮续发失败（${reason}），保留第 ${prevRound} 轮结果：\n\n${replyText}`);
-      return true;
-    }
-
-    // Reset per-round tracking & give the new round a fresh timeoutSec window
-    run.startedAtMs = Date.now();
-    run.beforeAssistantCount = assistCount;
-    run.beforeTotalRows = totalRows;
-    run.beforeLastHash = replyHash;
-    run.sawGenerating = Boolean(sendRes.is_generating);
-    run.idleConfirmTicks = 0;
-    run.seenToolCount = 0;
-    run.lastCheckedAt = Date.now();
-    return false;
+      toolsThisTurn,
+      pendingSteers,
+      restoreConvId,
+      restoreTitle,
+      boundThreadId: isTopicThread(run.threadId) ? run.threadId : findBoundThread({ convId: run.convId, title: finalTitle }, prefs.mcpPrefix),
+      rawUserPrompt: run.prompt,
+    });
   }
 
   if (Array.isArray(run.queuedSteers) && run.queuedSteers.length > 0 && !run.interrupted) {
@@ -1640,94 +1933,60 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
 
   const boundThreadId = findBoundThread({ convId, title: finalTitle }, prefs.mcpPrefix);
   const rawUserPrompt = String(insp.last_user_text || '').trim();
-  let goalMeta = null;
-  if (/^\/goal\s+/i.test(rawUserPrompt)) {
-    const parsedGoal = parseGoalCommand(rawUserPrompt.slice('/goal'.length).trim());
-    if (parsedGoal.goalText && parsedGoal.maxRounds > 1) {
-      goalMeta = { currentRound: 1, maxRounds: parsedGoal.maxRounds, goalText: parsedGoal.goalText, resumed: false };
-    }
-  } else {
-    const resumeMatch = rawUserPrompt.match(/^\[Goal 自主推进模式 · 第 (\d+)\/(\d+) 轮[^\]]*\]\s*\n原始目标：([^\n]+)/);
-    if (resumeMatch) {
-      const curR = Number(resumeMatch[1]);
-      const maxR = Number(resumeMatch[2]);
-      const gText = String(resumeMatch[3] || '').trim();
-      if (gText && curR >= 1 && curR < maxR) {
-        goalMeta = { currentRound: curR, maxRounds: maxR, goalText: gText, resumed: true };
-      }
-    }
-  }
-  const goalAlreadyDone = /^\s*GOAL_DONE\b/m.test(replyText) || /^\s*GOAL_BLOCKED\b/m.test(replyText);
 
-  if (goalMeta && !goalAlreadyDone && !findRunForChat(convId, finalTitle)) {
-    const { currentRound, maxRounds, goalText, resumed } = goalMeta;
-    const nextRound = currentRound + 1;
-    const headerNote = resumed
-      ? `🔄 **Goal 模式已自动续接**（已完成第 ${currentRound}/${maxRounds} 轮，正在自动续跑第 ${nextRound}/${maxRounds} 轮；在本话题发「停止」或 \`/goal stop\` 可中断）`
-      : `🔄 **已自动接管 App/网页发起的 Goal 模式**（已完成第 1/${maxRounds} 轮，正在自动续跑第 2/${maxRounds} 轮；在本话题发「停止」或 \`/goal stop\` 可中断）`;
-    enqueueNativeEvent({
-      id: `gdev-evt-${now}-${randomBytes(3).toString('hex')}`,
-      type: 'reply',
-      threadId: boundThreadId,
-      convId,
-      geminiTitle: finalTitle,
-      modelLabel: cleanModelDesc(insp.model_desc),
-      userPrompt: compactOneLine(rawUserPrompt, 120),
-      answer: `${headerNote}\n\n---\n${replyText}`,
-      replyHash,
-      createdAt: now,
-    });
-
-    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-    let ready = true;
-    if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
-      const sel = await selectChatAndVerify({ convId, title: finalTitle }, prefs, { maxAttempts: 2 });
-      ready = Boolean(sel.ok);
-      if (ready) await sleep(250);
+  // Goal v2 native takeover & post-restart recovery (disk-persisted!)
+  if (!findRunForChat(convId, finalTitle)) {
+    let activeGoal = findPersistedGoal({ convId, title: finalTitle, threadId: boundThreadId }, prefs.mcpPrefix);
+    if (activeGoal && activeGoal.status !== 'running' && activeGoal.status !== 'reviewing') {
+      activeGoal = null;
     }
-    if (ready) {
-      const nextPrompt = buildGoalRoundPrompt(goalText, nextRound, maxRounds);
-      const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: nextPrompt, timeoutMs: 18000 });
-      if (restoreConvId && restoreConvId !== convId) {
-        await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-      } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
-        await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
-      }
-      if (sendRes?.ok) {
-        const nativeTid = `native-goal:${key}`;
-        const goalRun = {
-          id: randomUUID(),
-          threadId: nativeTid,
-          isNativeGoal: true,
-          prompt: rawUserPrompt,
-          startedAtMs: Date.now(),
-          interrupted: false,
-          child: null,
-          detailTimer: null,
-          backend: 'app',
-          convId: convId || '',
-          geminiTitle: finalTitle || '',
-          modelLabel: cleanModelDesc(insp.model_desc),
-          isMcpRun: true,
-          beforeAssistantCount: assistCount,
-          beforeTotalRows: totalRows,
-          beforeLastHash: replyHash,
-          sawGenerating: Boolean(sendRes.is_generating),
-          idleConfirmTicks: 0,
-          seenToolCount: 0,
-          lastCheckedAt: Date.now(),
-          goal: {
-            text: goalText,
-            round: nextRound,
-            maxRounds,
-            startedAtMs: turnStartMs,
-            history: [{ round: currentRound, snippet: compactOneLine(replyText, 120) }],
-          },
-        };
-        inFlightRuns.set(nativeTid, goalRun);
+    if (!activeGoal && /^\/goal\s+/i.test(rawUserPrompt)) {
+      const parsed = parseGoalCommand(rawUserPrompt.slice('/goal'.length).trim());
+      if (parsed.subcommand === 'start' && parsed.goalText) {
+        activeGoal = createGoalRecord({
+          convId,
+          geminiTitle: finalTitle,
+          threadId: boundThreadId,
+          goalText: parsed.goalText,
+          checkCmd: parsed.checkCmd,
+          reviewEnabled: parsed.reviewEnabled,
+          keepModel: parsed.keepModel,
+          maxContinuations: parsed.maxContinuations,
+          now: turnStartMs,
+        });
+        upsertPersistedGoal(activeGoal);
       }
     }
-    return;
+    if (activeGoal) {
+      const toolsThisTurn = countToolsForTurn(turnStartMs, prefs);
+      const liveModel = cleanModelDesc(insp.model_desc);
+      const decision = evaluateGoalTurn(activeGoal, {
+        replyText,
+        toolsThisTurn,
+        modelLabel: liveModel,
+        now,
+      });
+      await applyGoalDecision({
+        run: null,
+        goal: activeGoal,
+        decision,
+        replyText,
+        replyHash,
+        assistCount,
+        totalRows,
+        convId,
+        finalTitle,
+        modelLabel: liveModel,
+        prefs,
+        toolsThisTurn,
+        pendingSteers: [],
+        restoreConvId,
+        restoreTitle,
+        boundThreadId,
+        rawUserPrompt,
+      });
+      return;
+    }
   }
 
   enqueueNativeEvent({
@@ -1782,13 +2041,20 @@ async function monitorTick() {
           if (isTopicThread(pendingRun.threadId)) {
             bindTopic(pendingRun.threadId, { convId: pendingRun.convId, geminiTitle: pendingRun.geminiTitle });
           }
+          if (pendingRun.goal) {
+            pendingRun.goal.convId = pendingRun.convId;
+            pendingRun.goal.geminiTitle = pendingRun.geminiTitle;
+            upsertPersistedGoal(pendingRun.goal);
+          }
         }
       }
 
       // 1. Active window first (zero window switch!)
       const activeRun = findRunForChat(activeConvId, activeTitle) || (!activeTitle && pendingRun ? pendingRun : null);
       if (activeRun) {
-        if (st.has_permission_prompt || !st.is_generating) {
+        if (activeRun.checkingGoal) {
+          // Local --check command is running asynchronously outside uiLock
+        } else if (st.has_permission_prompt || !st.is_generating) {
           const insp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
           if (insp?.ok) await finishOrAdvanceRunWithInspect(activeRun, insp, prefs, { sidebarItems });
         } else {
@@ -1878,6 +2144,7 @@ async function monitorTick() {
 
         const bgRun = findRunForChat(cid, title);
         if (bgRun) {
+          if (bgRun.checkingGoal) continue;
           if (item.status === 'running') {
             bgRun.sawGenerating = true;
             emitProgressForRun(bgRun, prefs);
@@ -1929,8 +2196,12 @@ async function monitorTick() {
         const bgEntry = bgRunningByKey.get(key);
         const finishedFromBg = Boolean(bgEntry && item.status === 'idle' && now - (bgEntry.lastPeekAt || 0) >= 15_000);
         const markedCompleted = item.status === 'completed';
+        const persistedGoal = findPersistedGoal({ convId: cid, title }, prefs.mcpPrefix);
+        const persistedGoalActive = Boolean(persistedGoal && (persistedGoal.status === 'running' || persistedGoal.status === 'reviewing'));
+        const needsPersistedGoalCheck = persistedGoalActive && now - (goalPollAt.get(persistedGoal.id) || 0) >= 15_000;
+        if (needsPersistedGoalCheck) goalPollAt.set(persistedGoal.id, now);
 
-        if (markedCompleted || finishedFromBg || isBrandNewTop || jumpedToTop) {
+        if (markedCompleted || finishedFromBg || isBrandNewTop || jumpedToTop || needsPersistedGoalCheck) {
           peekCandidates.push({ kind: 'native-check', convId: cid, title });
         }
       }
@@ -2015,7 +2286,7 @@ async function monitorTick() {
       // 3. Per-run timeout
       const timeoutMs = Math.max(60, Number(prefs.timeoutSec) || DEFAULT_TIMEOUT_SEC) * 1000;
       for (const run of [...inFlightRuns.values()]) {
-        if (run.backend !== 'app') continue;
+        if (run.backend !== 'app' || run.checkingGoal) continue;
         if (now - run.startedAtMs > timeoutMs) {
           completeFeishuRun(
             run,
@@ -2122,41 +2393,64 @@ async function executeTurn(run, promptText) {
     return completeFeishuRun(run, 'completed', `未找到可点击的授权按钮（${res?.approved?.error || res?.skipped || 'none'}）。`, null, { isSlashCommand: true });
   }
 
+  let goalResumedAutomatically = false;
   if (trimmed === '/goal' || trimmed.startsWith('/goal ')) {
     const arg = trimmed.slice('/goal'.length).trim();
-    if (arg === 'stop' || arg === '停止') {
-      const bound = isTopicThread(threadId) ? store.bindings[threadId] : null;
+    const parsedGoal = parseGoalCommand(arg);
+    const bound = isTopicThread(threadId) ? store.bindings[threadId] : null;
+
+    if (parsedGoal.subcommand === 'stop') {
       const targetRun = (bound ? findRunForChat(bound.convId, bound.geminiTitle) : null) || [...inFlightRuns.values()].find(r => r.goal && r.isNativeGoal);
-      if (!targetRun) {
-        return completeFeishuRun(run, 'completed', '当前没有正在运行的 App/网页 Goal 任务。', null, { isSlashCommand: true });
+      const persisted = findPersistedGoal({ convId: bound?.convId, title: bound?.geminiTitle, threadId }, prefs.mcpPrefix)
+        || (targetRun?.goal ? findPersistedGoal(targetRun.goal, prefs.mcpPrefix) : null)
+        || (!isTopicThread(threadId) ? listAllActiveGoals()[0] : null);
+      if (!targetRun && !persisted) {
+        return completeFeishuRun(run, 'completed', '当前没有运行中或暂停待恢复的 Goal 任务。', null, { isSlashCommand: true });
       }
-      targetRun.interrupted = true;
-      completeFeishuRun(targetRun, 'interrupted', `⏹ 已停止 Goal 自动续跑（${targetRun.geminiTitle || '当前对话'} · 第 ${targetRun.goal?.round || 1}/${targetRun.goal?.maxRounds || 10} 轮）。`);
-      return completeFeishuRun(run, 'completed', `⏹ 已停止「${targetRun.geminiTitle || '当前对话'}」的 Goal 自动续跑。`, null, { isSlashCommand: true });
-    }
-    if (!arg || arg === 'status') {
-      const activeGoals = [...inFlightRuns.values()].filter(r => r.goal);
-      if (!activeGoals.length) {
-        return completeFeishuRun(
-          run,
-          'completed',
-          '当前没有运行中的 Goal 任务。\n\n用法：\n- `/goal <目标与验收标准>`（默认最多 10 轮自动推进）\n- `/goal --max 15 <目标>`（自定义轮数上限，1–30）\n- 运行中发 `停止` 可随时中断本话题 Goal',
-          null,
-          { isSlashCommand: true }
-        );
+      if (targetRun) {
+        targetRun.interrupted = true;
+        try { targetRun.checkChild?.kill('SIGTERM'); } catch {}
+        if (targetRun.goal) removePersistedGoal(targetRun.goal);
+        completeFeishuRun(targetRun, 'interrupted', `⏹ 已停止 Goal 任务（${targetRun.geminiTitle || '当前对话'}）。`);
       }
-      const lines = ['当前运行中的 Goal 任务：'];
-      for (const r of activeGoals) {
-        lines.push(`- ${r.geminiTitle || '新对话'}：第 ${r.goal.round}/${r.goal.maxRounds} 轮（已运行 ${formatDurationShort(Date.now() - r.goal.startedAtMs)}）· ${compactOneLine(r.goal.text, 60)}`);
+      if (persisted) {
+        removePersistedGoal(persisted);
       }
-      return completeFeishuRun(run, 'completed', lines.join('\n'), null, { isSlashCommand: true });
+      const stoppedTitle = targetRun?.geminiTitle || persisted?.geminiTitle || '当前对话';
+      return completeFeishuRun(run, 'completed', `⏹ 已停止「${stoppedTitle}」的 Goal 任务。`, null, { isSlashCommand: true });
     }
-    const { maxRounds, goalText } = parseGoalCommand(arg);
-    if (!goalText) {
-      return completeFeishuRun(run, 'completed', '请提供 Goal 目标描述，例如：`/goal 修复测试失败并验证全部单测通过`', null, { isSlashCommand: true });
+
+    if (parsedGoal.subcommand === 'status') {
+      return completeFeishuRun(run, 'completed', formatGoalStatusList(listAllActiveGoals()), null, { isSlashCommand: true });
     }
-    run.goal = { text: goalText, round: 1, maxRounds, startedAtMs: Date.now(), history: [] };
-    promptText = buildGoalRoundPrompt(goalText, 1, maxRounds);
+
+    if (parsedGoal.subcommand === 'resume') {
+      const paused = findPersistedGoal({ convId: bound?.convId, title: bound?.geminiTitle, threadId }, prefs.mcpPrefix)
+        || (!isTopicThread(threadId) ? listAllActiveGoals().find(g => g.status === 'waiting_user') : null);
+      if (!paused) {
+        return completeFeishuRun(run, 'completed', '当前话题没有暂停待恢复的 Goal 任务。请直接发 `/goal <目标>` 启动新任务。', null, { isSlashCommand: true });
+      }
+      const resumed = resumeGoalRecord(paused, { now: Date.now(), note: parsedGoal.note });
+      run.goal = resumed;
+      goalResumedAutomatically = true;
+      promptText = buildGoalContinuePrompt(resumed, { kind: 'user_resume', userFollowup: parsedGoal.note });
+    } else {
+      if (!parsedGoal.goalText) {
+        return completeFeishuRun(run, 'completed', '请提供 Goal 目标描述，例如：`/goal 修复测试失败并验证全部单测通过`', null, { isSlashCommand: true });
+      }
+      run.goal = createGoalRecord({
+        convId: bound?.convId || '',
+        geminiTitle: bound?.geminiTitle || '',
+        threadId: isTopicThread(threadId) ? threadId : '',
+        goalText: parsedGoal.goalText,
+        checkCmd: parsedGoal.checkCmd,
+        reviewEnabled: parsedGoal.reviewEnabled,
+        keepModel: parsedGoal.keepModel,
+        maxContinuations: parsedGoal.maxContinuations,
+        now: Date.now(),
+      });
+      promptText = buildGoalInitialPrompt(run.goal);
+    }
   }
 
   if (trimmed === '/gstatus' || trimmed === '/ghelp') {
@@ -2286,7 +2580,9 @@ async function executeTurn(run, promptText) {
   }
   if (trimmed === '/gnew') {
     if (isTopicThread(threadId)) {
+      const prevBinding = store.bindings[threadId];
       delete store.bindings[threadId];
+      removePersistedGoal({ threadId, convId: prevBinding?.convId, geminiTitle: prevBinding?.geminiTitle });
       saveStore();
       return completeFeishuRun(run, 'completed', '✅ 已重置本话题绑定，下一条消息将在原生 Gemini.app 新开一条独立对话。', null, { isSlashCommand: true });
     }
@@ -2364,27 +2660,75 @@ async function executeTurn(run, promptText) {
 
   let forceNew = false;
   let actualPrompt = run.goal ? promptText : trimmed;
+
+  // Seamless resume: if this topic has a paused waiting_user Goal, a normal reply wakes it automatically!
+  if (!run.goal && !trimmed.startsWith('/')) {
+    const bound = isTopicThread(threadId) ? store.bindings[threadId] : null;
+    const paused = findPersistedGoal({ convId: bound?.convId, title: bound?.geminiTitle, threadId }, prefs.mcpPrefix);
+    if (paused && paused.status === 'waiting_user') {
+      const resumed = resumeGoalRecord(paused, { now: Date.now(), note: trimmed });
+      run.goal = resumed;
+      goalResumedAutomatically = true;
+      actualPrompt = buildGoalContinuePrompt(resumed, { kind: 'user_resume', userFollowup: trimmed });
+    }
+  }
+
   if (!run.goal && actualPrompt.startsWith('/gnew ')) {
     forceNew = true;
     actualPrompt = actualPrompt.slice(6).trim();
     if (isTopicThread(threadId) && store.bindings[threadId] && actualPrompt && (prefs.backend || 'auto').toLowerCase() !== 'ego') {
-      const detachedPrompt = /^\/goal(?:\s|$)/i.test(actualPrompt)
-        ? actualPrompt
-        : preparePromptForApp(actualPrompt, prefs, true);
+      let detachedGoal = null;
+      let detachedPrompt = preparePromptForApp(actualPrompt, prefs, true);
+      if (/^\/goal\s+/i.test(actualPrompt)) {
+        const parsedDetached = parseGoalCommand(actualPrompt.slice('/goal'.length).trim());
+        if (parsedDetached.subcommand === 'start' && parsedDetached.goalText) {
+          detachedGoal = createGoalRecord({
+            goalText: parsedDetached.goalText,
+            checkCmd: parsedDetached.checkCmd,
+            reviewEnabled: parsedDetached.reviewEnabled,
+            keepModel: parsedDetached.keepModel,
+            maxContinuations: parsedDetached.maxContinuations,
+            now: Date.now(),
+          });
+          detachedPrompt = preparePromptForApp(buildGoalInitialPrompt(detachedGoal), prefs, true);
+        }
+      }
       const launchRes = await withUiLock(async () => {
+        const sbBefore = await runAxAsync(['sidebar'], { timeoutMs: 6000 });
+        const prevConvIds = new Set((sbBefore?.items || []).map(i => i.conv_id).filter(Boolean));
         const nc = await runAxAsync(['new-chat'], { timeoutMs: 8000 });
         if (!nc.ok) return { ok: false, error: nc.error || 'new_chat_failed' };
+        let modelDesc = cleanModelDesc(nc.model_desc);
         await sleep(300);
+        if (detachedGoal && !detachedGoal.keepModel && needsCarbonSwitch(modelDesc)) {
+          const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING], { timeoutMs: 15000 });
+          if (sm.ok) modelDesc = cleanModelDesc(sm.model_desc) || modelDesc;
+        }
         const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: detachedPrompt, timeoutMs: 18000 });
         if (!sendRes.ok) return { ok: false, error: sendRes.blocked_by || sendRes.error || 'send_failed' };
-        return { ok: true, modelDesc: cleanModelDesc(sendRes.model_desc || nc.model_desc) };
+        if (detachedGoal) {
+          for (let attempt = 0; attempt < 4; attempt++) {
+            await sleep(900);
+            const sbAfter = await runAxAsync(['sidebar'], { timeoutMs: 6000 });
+            const top = sbAfter?.items?.[0];
+            if (top && top.conv_id && !prevConvIds.has(top.conv_id)) {
+              detachedGoal.convId = top.conv_id;
+              detachedGoal.geminiTitle = top.title || '';
+              break;
+            }
+          }
+          upsertPersistedGoal(detachedGoal);
+        }
+        return { ok: true, modelDesc: cleanModelDesc(sendRes.model_desc) || modelDesc };
       });
       if (!launchRes.ok) {
         return completeFeishuRun(run, 'failed', '', `新建独立对话失败：${launchRes.error}`, { isSlashCommand: true });
       }
-      scheduleMonitor(BUSY_MONITOR_MS);
+      if (monitorTimer) clearTimeout(monitorTimer);
+      scheduleNextMonitor();
       const modelNote = launchRes.modelDesc ? `（${launchRes.modelDesc}）` : '';
-      return completeFeishuRun(run, 'completed', `✅ 已在原生 Gemini.app 新开独立对话${modelNote}执行（不影响本话题）。完成后将自动在群里创建一个纯标题新话题并 @ 你。`, null, { isSlashCommand: true });
+      const goalNote = detachedGoal ? ' 🎯 Goal v2' : '';
+      return completeFeishuRun(run, 'completed', `✅ 已在原生 Gemini.app 新开独立${goalNote}对话${modelNote}执行（不影响本话题）。完成后将自动在群里创建一个纯标题新话题并 @ 你。`, null, { isSlashCommand: true });
     }
   }
 
@@ -2392,12 +2736,22 @@ async function executeTurn(run, promptText) {
     const sub = await submitAppPrompt(run, actualPrompt, prefs, { forceNew });
     if (run.interrupted) return completeFeishuRun(run, 'interrupted', '');
     if (sub.ok) {
+      if (run.goal) {
+        run.goal.convId = sub.convId || run.convId || run.goal.convId;
+        run.goal.geminiTitle = sub.resolvedTitle || run.geminiTitle || run.goal.geminiTitle;
+        upsertPersistedGoal(run.goal);
+      }
       const titleInfo = sub.resolvedTitle && !isTemporaryPromptTitle(sub.resolvedTitle, actualPrompt) ? `「${sub.resolvedTitle}」` : '新对话';
       const modelInfo = sub.modelLabel ? `（${sub.modelLabel}）` : '';
-      const goalPrefix = run.goal ? `🎯 Goal 模式（第 1/${run.goal.maxRounds} 轮）` : '';
+      const goalFlags = [];
+      if (run.goal?.checkCmd) goalFlags.push('含验收命令');
+      if (run.goal && !run.goal.reviewEnabled) goalFlags.push('免自审');
+      const goalTag = run.goal
+        ? (goalResumedAutomatically ? '🎯 已自动恢复 Goal v2' : `🎯 Goal v2 自闭环${goalFlags.length ? `（${goalFlags.join(' · ')}）` : ''}`)
+        : '';
       const msg = sub.queued
-        ? `⏳ ${titleInfo}${modelInfo} 正在执行上一轮，${goalPrefix ? goalPrefix + '已' : '已'}自动排队——当前轮结束后立即自动发送（发「停止」可取消排队）。`
-        : `${goalPrefix ? goalPrefix + ' · ' : ''}已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`;
+        ? `⏳ ${titleInfo}${modelInfo} 正在执行上一轮，${goalTag ? goalTag + '已' : '已'}自动排队——当前轮结束后立即自动发送（发「停止」可取消排队）。`
+        : `${goalTag ? goalTag + ' · ' : ''}已提交到原生 Gemini.app ${titleInfo}${modelInfo}，云端执行中…${isTopicThread(threadId) ? '（可继续在其它话题并发下达任务）' : ''}`;
       emitProgressForRun(run, prefs, msg);
       if (monitorTimer) {
         clearTimeout(monitorTimer);
@@ -2479,7 +2833,7 @@ function handlePeer(peer) {
     if (m.method === 'initialize') {
       return send({
         id: m.id,
-        result: { serverInfo: { name: 'agent_feishu_gdev', version: '2.1.0' }, capabilities: { concurrentTopics: true, mcpFilter: true } },
+        result: { serverInfo: { name: 'agent_feishu_gdev', version: '2.2.0' }, capabilities: { concurrentTopics: true, mcpFilter: true } },
       });
     }
     if (m.method === 'initialized') return;
@@ -2551,19 +2905,35 @@ function handlePeer(peer) {
           return;
         }
         if (steerText.startsWith('/goal ')) {
-          const { maxRounds, goalText } = parseGoalCommand(steerText.slice('/goal'.length).trim());
-          if (goalText) {
+          const parsedSteer = parseGoalCommand(steerText.slice('/goal'.length).trim());
+          if (parsedSteer.subcommand === 'start' && parsedSteer.goalText) {
             if (run.goal) {
-              run.goal.text = goalText;
-              if (/--max|-m|--rounds/.test(steerText)) run.goal.maxRounds = maxRounds;
+              run.goal.goalText = parsedSteer.goalText;
+              if (parsedSteer.explicitMax) run.goal.maxContinuations = parsedSteer.maxContinuations;
+              if (parsedSteer.checkCmd) run.goal.checkCmd = parsedSteer.checkCmd;
+              if (/--no-review|--skip-review|--review/i.test(steerText)) run.goal.reviewEnabled = parsedSteer.reviewEnabled;
+              if (/--keep-model/i.test(steerText)) run.goal.keepModel = parsedSteer.keepModel;
+              run.goal.reviewed = false;
+              run.goal.updatedAtMs = Date.now();
             } else {
-              run.goal = { text: goalText, round: 1, maxRounds, startedAtMs: run.startedAtMs || Date.now(), history: [] };
+              run.goal = createGoalRecord({
+                convId: run.convId || '',
+                geminiTitle: run.geminiTitle || '',
+                threadId: isTopicThread(threadId) ? threadId : '',
+                goalText: parsedSteer.goalText,
+                checkCmd: parsedSteer.checkCmd,
+                reviewEnabled: parsedSteer.reviewEnabled,
+                keepModel: parsedSteer.keepModel,
+                maxContinuations: parsedSteer.maxContinuations,
+                now: run.startedAtMs || Date.now(),
+              });
             }
+            upsertPersistedGoal(run.goal);
             if (run.waitingForIdle) {
-              run.queuedPrompt = buildGoalRoundPrompt(goalText, 1, run.goal.maxRounds);
+              run.queuedPrompt = buildGoalInitialPrompt(run.goal);
             }
             reply({});
-            emitProgressForRun(run, prefs, `🎯 已更新本话题 Goal 目标为「${compactOneLine(goalText, 80)}」，当前轮结束后自动按新目标推进…`);
+            emitProgressForRun(run, prefs, `🎯 已更新本话题 Goal 目标为「${compactOneLine(parsedSteer.goalText, 80)}」，当前轮结束后自动按新目标推进…`);
             return;
           }
         }
@@ -2583,6 +2953,8 @@ function handlePeer(peer) {
         }
         run.interrupted = true;
         try { run.child?.kill('SIGTERM'); } catch {}
+        try { run.checkChild?.kill('SIGTERM'); } catch {}
+        if (run.goal) removePersistedGoal(run.goal);
         reply({});
         completeFeishuRun(run, 'interrupted', '');
         return;
@@ -2634,6 +3006,7 @@ function stop() {
   for (const run of inFlightRuns.values()) {
     if (run.detailTimer) clearTimeout(run.detailTimer);
     try { run.child?.kill('SIGTERM'); } catch {}
+    try { run.checkChild?.kill('SIGTERM'); } catch {}
   }
   server.close();
   try { fs.unlinkSync(socketPath); } catch {}
