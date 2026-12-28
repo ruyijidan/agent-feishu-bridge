@@ -15,6 +15,7 @@ export class ThreadRouter extends EventEmitter {
     this.createClient = createClient;
     this.macRequests = new Map();
     this.nextRequest = 1;
+    this.macSocketPath = null;
     for (const type of ['notification', 'request']) primary.on(type, message => this.emit(type, message));
   }
 
@@ -40,25 +41,57 @@ export class ThreadRouter extends EventEmitter {
   isMacThread(threadId) { return (this.routeName === 'mac' && this.ownsThread(threadId)) || this.primary.isMacThread?.(threadId) || false; }
   isRoutedThread(threadId) { return this.ownsThread(threadId) || this.primary.isRoutedThread?.(threadId) || false; }
 
+  readEndpointSocket() {
+    try {
+      return fs.readFileSync(this.endpointFile, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  dropStaleClient() {
+    const stale = this.macClient;
+    this.macConnection = null;
+    this.macClient = null;
+    this.macSocketPath = null;
+    this.macRequests.clear();
+    if (stale) {
+      try { stale.close(); } catch {}
+    }
+    for (const threadId of this.threadIds) this.emit('threadDisconnected', threadId);
+  }
+
   async connectMac() {
-    if (this.macConnection) return this.macConnection;
+    if (this.macConnection) {
+      const latestSocket = this.readEndpointSocket();
+      if (latestSocket && this.macSocketPath && latestSocket !== this.macSocketPath) {
+        this.dropStaleClient();
+      } else {
+        return this.macConnection;
+      }
+    }
     const connect = async () => {
       const socket = fs.readFileSync(this.endpointFile, 'utf8').trim();
       const baseDir = this.endpointFile.replace(/\/[^/]+$/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (!new RegExp(`^${baseDir}/${this.routeName}-[a-f0-9]{12}\\.sock$`).test(socket)) throw new Error(`${this.routeName} 中继地址无效`);
       const client = this.createClient(socket);
       client.on('fatal', () => {
+        if (this.macClient !== client) return;
         this.macConnection = null;
+        this.macClient = null;
+        this.macSocketPath = null;
         this.macRequests.clear();
         for (const threadId of this.threadIds) this.emit('threadDisconnected', threadId);
       });
       client.on('request', message => {
+        if (this.macClient !== client) return;
         if (!this.ownsThread(message.params?.threadId)) return;
         const id = `${this.routeName}:${this.nextRequest++}`;
         this.macRequests.set(id, { client, id: message.id });
         this.emit('request', { ...message, id });
       });
       client.on('notification', message => {
+        if (this.macClient !== client) return;
         if (!this.ownsThread(message.params?.threadId)) return;
         if (message.method === 'serverRequest/resolved') {
           const request = [...this.macRequests].find(([, r]) => r.id === message.params.requestId);
@@ -70,8 +103,16 @@ export class ThreadRouter extends EventEmitter {
         this.emit('notification', message);
       });
       this.macClient = client;
+      this.macSocketPath = socket;
       try { await client.start(); return client; }
-      catch (error) { client.close(); throw error; }
+      catch (error) {
+        if (this.macClient === client) {
+          this.macClient = null;
+          this.macSocketPath = null;
+        }
+        client.close();
+        throw error;
+      }
     };
     this.macConnection = connect().catch(error => {
       this.macConnection = null;
