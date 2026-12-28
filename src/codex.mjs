@@ -14,11 +14,17 @@ export class Codex extends EventEmitter {
   async start() {
     if (this.transport === 'relay') {
       const relay = this.relay = net.createConnection(this.remote.socket);
+      await new Promise((resolve, reject) => {
+        const onConnect = () => { relay.off('error', onError); resolve(); };
+        const onError = error => { relay.off('connect', onConnect); reject(error); };
+        relay.once('connect', onConnect);
+        relay.once('error', onError);
+      });
       this.lines = readline.createInterface({ input: relay });
+      this.lines.on('error', () => {});
       this.lines.on('line', line => this.onMessage(line));
       relay.on('close', () => this.fail(new Error('远程原生 Codex 中继已断开')));
       relay.on('error', error => this.fail(error));
-      await new Promise((resolve, reject) => { relay.once('connect', resolve); relay.once('error', reject); });
     } else if (this.transport === 'unix') {
       const socket = path.join(this.codexHome, 'app-server-control/app-server-control.sock');
       this.socket = new WebSocket(`ws+unix://${socket}:/`, { handshakeTimeout: 10000 });
@@ -40,6 +46,7 @@ export class Codex extends EventEmitter {
     this.proc.on('error', error => this.fail(error));
     this.proc.on('exit', (code, signal) => this.fail(new Error(`Codex 进程退出 (${code ?? signal})`)));
     this.lines = readline.createInterface({ input: this.proc.stdout });
+    this.lines.on('error', () => {});
     this.lines.on('line', line => this.onMessage(line));
     // Never log raw stdout or stderr: configuration and tool output may contain secrets.
     this.proc.stderr.on('data', () => {});
