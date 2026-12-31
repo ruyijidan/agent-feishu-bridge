@@ -250,7 +250,20 @@ function formatDurationShort(ms) {
   return s ? `${m}m${s}s` : `${m}m`;
 }
 
+const RELAY_LOCK_OWNER = `gdev36-relay-${process.pid}`;
+const AX_MUTATING_CMDS = new Set(['select', 'rename', 'new-chat', 'set-model', 'send', 'approve']);
+let activeRemoteLockOwner = '';
+
 function runAxAsync(args, { stdinText = null, timeoutMs = 12000 } = {}) {
+  const finalArgs = [...args];
+  if (
+    activeRemoteLockOwner &&
+    finalArgs.length > 0 &&
+    AX_MUTATING_CMDS.has(finalArgs[0]) &&
+    !finalArgs.includes('--lock-owner')
+  ) {
+    finalArgs.push('--lock-owner', activeRemoteLockOwner);
+  }
   return new Promise(resolve => {
     let stdout = '';
     let stderr = '';
@@ -262,7 +275,7 @@ function runAxAsync(args, { stdinText = null, timeoutMs = 12000 } = {}) {
     };
     let child;
     try {
-      child = spawn(gdevAxBin, args, { stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      child = spawn(gdevAxBin, finalArgs, { stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (err) {
       return finish({ ok: false, error: err.message });
     }
@@ -296,15 +309,48 @@ function runAxAsync(args, { stdinText = null, timeoutMs = 12000 } = {}) {
   });
 }
 
+async function acquireRemoteUiLock({ ttl = 45, waitMs = 15000 } = {}) {
+  if (activeRemoteLockOwner === RELAY_LOCK_OWNER) return { acquired: false, alreadyHeld: true };
+  const deadline = Date.now() + Math.max(0, waitMs);
+  while (true) {
+    const res = await runAxAsync(['lock', '--owner', RELAY_LOCK_OWNER, '--ttl', String(ttl)], { timeoutMs: 6000 });
+    if (res?.ok) {
+      activeRemoteLockOwner = RELAY_LOCK_OWNER;
+      return { acquired: true, alreadyHeld: false };
+    }
+    if (res?.error === 'unknown_command') {
+      return { acquired: false, alreadyHeld: false, unsupported: true };
+    }
+    if (res?.blocked_by !== 'ui_locked' || Date.now() >= deadline) {
+      return { acquired: false, alreadyHeld: false, lockedBy: res?.holder || 'other', error: res?.blocked_by || res?.error || 'ui_locked' };
+    }
+    await sleep(450);
+  }
+}
+
+async function releaseRemoteUiLock(lockInfo) {
+  if (!lockInfo?.acquired) return;
+  activeRemoteLockOwner = '';
+  await runAxAsync(['unlock', '--owner', RELAY_LOCK_OWNER], { timeoutMs: 4000 }).catch(() => {});
+}
+
 let uiLockTail = Promise.resolve();
-function withUiLock(fn) {
+function withUiLock(fn, { remoteLock = false, waitMs = 15000, ttl = 45 } = {}) {
   const prev = uiLockTail;
   let release;
   uiLockTail = new Promise(resolve => { release = resolve; });
   return prev.catch(() => {}).then(async () => {
+    let remoteInfo = null;
     try {
+      if (remoteLock) {
+        remoteInfo = await acquireRemoteUiLock({ ttl, waitMs });
+        if (!remoteInfo.acquired && !remoteInfo.alreadyHeld && !remoteInfo.unsupported) {
+          return { ok: false, blocked_by: 'ui_locked', error: `Gemini.app 正被其他进程占用（${remoteInfo.lockedBy}），为避免串台已暂停本次操作，请稍后重试` };
+        }
+      }
       return await fn();
     } finally {
+      await releaseRemoteUiLock(remoteInfo);
       release();
     }
   });
@@ -1057,6 +1103,20 @@ async function safePeekChat(
     if ((curInsp.input_box?.current_value_len || 0) > 0) {
       return { ok: false, skipped: 'user_typing' };
     }
+    if (prevChatRows === 0) {
+      return { ok: false, skipped: 'on_new_chat' };
+    }
+  }
+
+  let peekLock = null;
+  if (!alreadyHere || approveMode) {
+    peekLock = await acquireRemoteUiLock({ ttl: 25, waitMs: 0 });
+    if (!peekLock.acquired && !peekLock.alreadyHeld && !peekLock.unsupported) {
+      return { ok: false, skipped: 'ui_locked' };
+    }
+  }
+  try {
+  if (!alreadyHere) {
     const sel = await selectChatAndVerify({ convId, title }, prefs || loadPrefs(), { maxAttempts: 2 });
     if (!sel.ok) return { ok: false, skipped: sel.error || 'select_failed' };
     await sleep(300);
@@ -1148,6 +1208,9 @@ async function safePeekChat(
     return { ok: false, skipped: 'stale_dom_after_select' };
   }
   return { ok: Boolean(targetInsp?.ok), inspect: targetInsp, approved, untrustedPrompt, landedTitle };
+  } finally {
+    await releaseRemoteUiLock(peekLock);
+  }
 }
 
 function emitProgressForRun(run, prefs, customText = null) {
@@ -1332,19 +1395,23 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
       }
     }
 
+    const targetGuardArgs = shouldCreateNew
+      ? ['--expect-empty']
+      : (targetTitle ? ['--expect-title', targetTitle] : []);
+
     if (prefs.mode && prefs.mode !== 'keep') {
-      const mArgs = ['set-model', '--model', prefs.mode];
+      const mArgs = ['set-model', '--model', prefs.mode, ...targetGuardArgs];
       if (prefs.thinking && prefs.mode !== 'auto') mArgs.push('--thinking', prefs.thinking);
       const sm = await runAxAsync(mArgs, { timeoutMs: 15000 });
       if (sm.ok) modelLabel = cleanModelDesc(sm.model_desc) || modelLabel;
     } else if (run.goal && !run.goal.keepModel && needsCarbonSwitch(modelLabel)) {
-      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING], { timeoutMs: 15000 });
+      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING, ...targetGuardArgs], { timeoutMs: 15000 });
       if (sm.ok) modelLabel = cleanModelDesc(sm.model_desc) || modelLabel;
     }
 
     const isFirstTurn = shouldCreateNew || beforeAssistantCount === 0;
     const finalPrompt = preparePromptForApp(promptText, prefs, isFirstTurn);
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: finalPrompt, timeoutMs: 18000 });
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...targetGuardArgs], { stdinText: finalPrompt, timeoutMs: 18000 });
     if (!sendRes.ok) {
       const reason = sendRes.blocked_by || sendRes.error || 'unknown';
       if (reason === 'is_generating' && !shouldCreateNew) {
@@ -1418,7 +1485,7 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
     }
 
     return { ok: true, convId: resolvedConvId, resolvedTitle, modelLabel };
-  });
+  }, { remoteLock: true, waitMs: 20000, ttl: 45 });
 }
 
 async function applyGoalDecision({
@@ -1593,31 +1660,43 @@ async function applyGoalDecision({
     }
   }
 
-  const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-  if (resolvedTitle && !titlesMatch(curWin, resolvedTitle, prefs.mcpPrefix)) {
-    const sel = await selectChatAndVerify({ convId: resolvedConvId, title: resolvedTitle }, prefs, { maxAttempts: 2 });
-    if (!sel.ok) {
-      const paused = { ...syncedGoal, status: 'waiting_user', lastBlocker: `切换目标对话失败（${sel.error}）`, updatedAtMs: Date.now() };
-      upsertPersistedGoal(paused);
-      return deliverFinal(`⚠️ **Goal 自动续跑切换对话失败（${sel.error}）**，已暂停等待回复继续：\n\n${cleanBody}`);
-    }
-    await sleep(250);
+  const goalLock = await acquireRemoteUiLock({ ttl: 40, waitMs: 15000 });
+  if (!goalLock.acquired && !goalLock.alreadyHeld && !goalLock.unsupported) {
+    const paused = { ...syncedGoal, status: 'waiting_user', lastBlocker: `窗口被其他进程占用（${goalLock.lockedBy}）`, updatedAtMs: Date.now() };
+    upsertPersistedGoal(paused);
+    return deliverFinal(`⚠️ **Goal 自动续跑时 Gemini.app 正被其他进程占用（${goalLock.lockedBy}）**，为避免串台已暂停等待回复继续：\n\n${cleanBody}`);
   }
-
   let effectiveModel = modelLabel;
-  if (decision.switchModel) {
-    const mArgs = ['set-model', '--model', decision.switchModel.model];
-    if (decision.switchModel.thinking) mArgs.push('--thinking', decision.switchModel.thinking);
-    const sm = await runAxAsync(mArgs, { timeoutMs: 15000 });
-    if (sm.ok) effectiveModel = cleanModelDesc(sm.model_desc) || effectiveModel;
-  }
+  let sendRes;
+  try {
+    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+    if (resolvedTitle && !titlesMatch(curWin, resolvedTitle, prefs.mcpPrefix)) {
+      const sel = await selectChatAndVerify({ convId: resolvedConvId, title: resolvedTitle }, prefs, { maxAttempts: 2 });
+      if (!sel.ok) {
+        const paused = { ...syncedGoal, status: 'waiting_user', lastBlocker: `切换目标对话失败（${sel.error}）`, updatedAtMs: Date.now() };
+        upsertPersistedGoal(paused);
+        return deliverFinal(`⚠️ **Goal 自动续跑切换对话失败（${sel.error}）**，已暂停等待回复继续：\n\n${cleanBody}`);
+      }
+      await sleep(250);
+    }
 
-  const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: decision.nextPrompt, timeoutMs: 18000 });
+    const goalGuardArgs = resolvedTitle ? ['--expect-title', resolvedTitle] : [];
+    if (decision.switchModel) {
+      const mArgs = ['set-model', '--model', decision.switchModel.model, ...goalGuardArgs];
+      if (decision.switchModel.thinking) mArgs.push('--thinking', decision.switchModel.thinking);
+      const sm = await runAxAsync(mArgs, { timeoutMs: 15000 });
+      if (sm.ok) effectiveModel = cleanModelDesc(sm.model_desc) || effectiveModel;
+    }
 
-  if (restoreConvId && restoreConvId !== resolvedConvId) {
-    await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-  } else if (!restoreConvId && restoreTitle && resolvedTitle && !titlesMatch(restoreTitle, resolvedTitle, prefs.mcpPrefix)) {
-    await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+    sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...goalGuardArgs], { stdinText: decision.nextPrompt, timeoutMs: 18000 });
+
+    if (restoreConvId && restoreConvId !== resolvedConvId) {
+      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+    } else if (!restoreConvId && restoreTitle && resolvedTitle && !titlesMatch(restoreTitle, resolvedTitle, prefs.mcpPrefix)) {
+      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+    }
+  } finally {
+    await releaseRemoteUiLock(goalLock);
   }
 
   if (!sendRes?.ok) {
@@ -1736,12 +1815,13 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
     }
     const freshInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
     if (freshInsp?.ok && freshInsp.is_generating) return false;
+    const qGuardArgs = latestTitle ? ['--expect-title', latestTitle] : [];
     if (run.goal && !run.goal.keepModel && needsCarbonSwitch(cleanModelDesc(freshInsp?.model_desc || insp?.model_desc) || run.modelLabel)) {
-      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING], { timeoutMs: 15000 });
+      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING, ...qGuardArgs], { timeoutMs: 15000 });
       if (sm.ok) run.modelLabel = cleanModelDesc(sm.model_desc) || run.modelLabel;
     }
     const queuedText = run.queuedPrompt;
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: queuedText, timeoutMs: 18000 });
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...qGuardArgs], { stdinText: queuedText, timeoutMs: 18000 });
     if (restoreConvId && restoreConvId !== run.convId) {
       await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
     } else if (!restoreConvId && restoreTitle && latestTitle && !titlesMatch(restoreTitle, latestTitle, prefs.mcpPrefix)) {
@@ -1862,7 +1942,8 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
       }
       await sleep(250);
     }
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: steerText, timeoutMs: 18000 });
+    const steerGuardArgs = finalTitle ? ['--expect-title', finalTitle] : [];
+    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...steerGuardArgs], { stdinText: steerText, timeoutMs: 18000 });
     if (restoreConvId && restoreConvId !== run.convId) {
       await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
     } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
@@ -2085,6 +2166,9 @@ async function monitorTick() {
         return;
       }
       consecutiveAxErrors = 0;
+      if (st.ui_lock_holder && st.ui_lock_holder !== RELAY_LOCK_OWNER) {
+        return;
+      }
 
       const sb = await runAxAsync(['sidebar'], { timeoutMs: 15000 });
       const sidebarItems = sb?.ok && Array.isArray(sb.items) ? sb.items : [];
@@ -2654,7 +2738,7 @@ async function executeTurn(run, promptText) {
     }
     const { backend, axStatus } = await resolveLiveBackendAsync(prefs);
     if (backend === 'app' && axStatus?.ok) {
-      const nc = await withUiLock(() => runAxAsync(['new-chat'], { timeoutMs: 8000 }));
+      const nc = await withUiLock(() => runAxAsync(['new-chat'], { timeoutMs: 8000 }), { remoteLock: true, waitMs: 15000, ttl: 25 });
       if (nc.ok) return completeFeishuRun(run, 'completed', `✅ 已在原生 Gemini.app 新开对话（${nc.window_title}，当前模型：${cleanModelDesc(nc.model_desc) || '-'}）。`, null, { isSlashCommand: true });
       return completeFeishuRun(run, 'completed', `新建对话失败：${nc.error || 'unknown'}`, null, { isSlashCommand: true });
     }
@@ -2763,14 +2847,14 @@ async function executeTurn(run, promptText) {
         const sbBefore = await runAxAsync(['sidebar'], { timeoutMs: 6000 });
         const prevConvIds = new Set((sbBefore?.items || []).map(i => i.conv_id).filter(Boolean));
         const nc = await runAxAsync(['new-chat'], { timeoutMs: 8000 });
-        if (!nc.ok) return { ok: false, error: nc.error || 'new_chat_failed' };
+        if (!nc.ok) return { ok: false, error: nc.blocked_by || nc.error || 'new_chat_failed' };
         let modelDesc = cleanModelDesc(nc.model_desc);
         await sleep(300);
         if (detachedGoal && !detachedGoal.keepModel && needsCarbonSwitch(modelDesc)) {
-          const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING], { timeoutMs: 15000 });
+          const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING, '--expect-empty'], { timeoutMs: 15000 });
           if (sm.ok) modelDesc = cleanModelDesc(sm.model_desc) || modelDesc;
         }
-        const sendRes = await runAxAsync(['send', '--message-stdin', '--clear'], { stdinText: detachedPrompt, timeoutMs: 18000 });
+        const sendRes = await runAxAsync(['send', '--message-stdin', '--clear', '--expect-empty'], { stdinText: detachedPrompt, timeoutMs: 18000 });
         if (!sendRes.ok) return { ok: false, error: sendRes.blocked_by || sendRes.error || 'send_failed' };
         if (detachedGoal) {
           for (let attempt = 0; attempt < 4; attempt++) {
@@ -2786,7 +2870,7 @@ async function executeTurn(run, promptText) {
           upsertPersistedGoal(detachedGoal);
         }
         return { ok: true, modelDesc: cleanModelDesc(sendRes.model_desc) || modelDesc };
-      });
+      }, { remoteLock: true, waitMs: 20000, ttl: 45 });
       if (!launchRes.ok) {
         return completeFeishuRun(run, 'failed', '', `新建独立对话失败：${launchRes.error}`, { isSlashCommand: true });
       }
