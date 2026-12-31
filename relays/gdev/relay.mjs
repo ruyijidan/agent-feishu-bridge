@@ -1048,16 +1048,53 @@ async function safePeekChat(
   const curClean = stripGeminiWindowTitle(curInsp.window_title);
   const alreadyHere = Boolean(title && curClean === title);
 
+  const prevChatRows = Number(curInsp.total_chat_rows || 0);
+  const prevAssistHash = sha256Short(curInsp.last_assistant_text || '');
+  const prevUserHash = sha256Short(curInsp.last_user_text || '');
+  const targetSeen = !alreadyHere ? getSeenRecord(convId, title) : null;
+
   if (!alreadyHere) {
     if ((curInsp.input_box?.current_value_len || 0) > 0) {
       return { ok: false, skipped: 'user_typing' };
     }
     const sel = await selectChatAndVerify({ convId, title }, prefs || loadPrefs(), { maxAttempts: 2 });
     if (!sel.ok) return { ok: false, skipped: sel.error || 'select_failed' };
-    await sleep(250);
+    await sleep(300);
   }
 
   let targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+  let staleDom = false;
+  if (!alreadyHere && targetInsp?.ok) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const tRows = Number(targetInsp.total_chat_rows || 0);
+      const tAssist = Number(targetInsp.assistant_count || 0);
+      const tAssistHash = sha256Short(targetInsp.last_assistant_text || '');
+      const tUserHash = sha256Short(targetInsp.last_user_text || '');
+      const sameAsOldChat = Boolean(
+        prevAssistHash && tAssistHash === prevAssistHash && tUserHash === prevUserHash && tRows === prevChatRows
+      );
+      const hydratingBehindBaseline = Boolean(
+        targetSeen && (
+          (targetSeen.totalChatRows && tRows < targetSeen.totalChatRows) ||
+          (!targetSeen.totalChatRows && targetSeen.assistantCount && tAssist < targetSeen.assistantCount)
+        )
+      );
+      staleDom = sameAsOldChat;
+      if (!sameAsOldChat && !hydratingBehindBaseline) break;
+      await sleep(400);
+      const retryInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+      if (retryInsp?.ok) targetInsp = retryInsp;
+    }
+    if (staleDom) {
+      const tRows = Number(targetInsp.total_chat_rows || 0);
+      const tAssistHash = sha256Short(targetInsp.last_assistant_text || '');
+      const tUserHash = sha256Short(targetInsp.last_user_text || '');
+      staleDom = Boolean(
+        prevAssistHash && tAssistHash === prevAssistHash && tUserHash === prevUserHash && tRows === prevChatRows
+      );
+    }
+  }
+
   let landedTitle = stripGeminiWindowTitle(targetInsp?.window_title);
   const titleMismatch = Boolean(
     title && landedTitle && landedTitle !== title &&
@@ -1106,6 +1143,9 @@ async function safePeekChat(
   // Guard against stale view mismatch (never attribute previous chat's text to target!)
   if (titleMismatch) {
     return { ok: false, skipped: `window_mismatch:${landedTitle}` };
+  }
+  if (staleDom) {
+    return { ok: false, skipped: 'stale_dom_after_select' };
   }
   return { ok: Boolean(targetInsp?.ok), inspect: targetInsp, approved, untrustedPrompt, landedTitle };
 }
@@ -1910,8 +1950,16 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
     )
   );
   if (rowsRegressed) {
-    // Scrolled-up / NSTableView-virtualized viewport omits bottom rows — never emit a stale mid-chat message!
-    bgRunningByKey.delete(key);
+    // Scrolled-up / NSTableView-virtualized viewport or still-hydrating switch omits bottom rows.
+    // Keep bgRunningByKey for a few retries instead of permanently dropping a completed background turn.
+    const entry = bgRunningByKey.get(key);
+    if (entry) {
+      entry.regressRetries = (entry.regressRetries || 0) + 1;
+      entry.lastPeekAt = now;
+      if (entry.regressRetries >= 4 || now - entry.addedAt > 12 * 60_000) {
+        bgRunningByKey.delete(key);
+      }
+    }
     return;
   }
 
