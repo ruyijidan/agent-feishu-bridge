@@ -408,6 +408,8 @@ test('gdev topic guards clean topic titles against temporary prompt snippets and
   const cards = [];
   const gdevEvents = [];
   const codex = {
+    on() {},
+    isRoutedThread: () => true,
     call: async (method, params) => {
       if (method === 'gdev/events/poll') return { events: gdevEvents.splice(0) };
       if (method === 'gdev/events/ack' || method === 'gdev/bindTopic') return { ok: true };
@@ -432,13 +434,9 @@ test('gdev topic guards clean topic titles against temporary prompt snippets and
     log: () => {},
   });
   bridge.state.owner = { openId: 'ou_owner' };
-  bridge.groupBindings.grp_gemini = {
-    mode: 'topic',
-    autoReply: true,
-    defaultThreadPrefix: 'gdev:',
-    topics: {
-      om_existing_root: { sourceChat: 'grp_gemini', sessionId: 'sess_orig', geminiTitle: '🔧 小米8性能测试规划', convId: 'c_old_conv' },
-    },
+  bridge.bindGroup({ chatId: 'grp_gemini', mode: 'topic', defaultThreadPrefix: 'gdev:' });
+  bridge.groupBindings.grp_gemini.topics.om_existing_root = {
+    sourceChat: 'grp_gemini', sessionId: 'sess_orig', geminiTitle: '🔧 小米8性能测试规划', convId: 'c_old_conv',
   };
   bridge.sessions.grp_gemini = {
     sess_orig: { id: 'sess_orig', name: '🔧 小米8性能测试规划', threadId: 'gdev:om_existing_root' },
