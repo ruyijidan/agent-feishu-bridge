@@ -119,7 +119,7 @@ function extractPermissionPromptInfo(insp) {
     for (const b of insp.permission_buttons) {
       for (const field of [b?.desc, b?.help, b?.title]) {
         const txt = String(field || '').trim();
-        if (txt && /要允许\s*Gemini|Allow\s*Gemini|Let\s*Gemini/i.test(txt)) {
+        if (txt && /要允许\s*Gemini|允许\s*Gemini|是否允许|允许使用|允许调用|允许运行|允许执行|Allow\s*Gemini|Let\s*Gemini|wants\s+to\s+(?:use|run)/i.test(txt)) {
           candidates.push(txt);
         }
       }
@@ -130,10 +130,19 @@ function extractPermissionPromptInfo(insp) {
   for (const txt of candidates) {
     const m =
       txt.match(/[“"「『']([^”"」』']{1,64})[”"」』']/) ||
-      txt.match(/(?:使用|use)\s+([A-Za-z0-9_.\-\u4e00-\u9fff ]{1,48}?)(?:吗|\?|$)/i);
+      txt.match(/(?:使用|调用|运行|执行|use|run|call)\s+([A-Za-z0-9_.\-\u4e00-\u9fff ]{1,48}?)(?:吗|\?|$)/i);
     if (m && m[1]) {
       toolName = m[1].trim();
       break;
+    }
+  }
+  if (!toolName && candidates.length) {
+    const allNorm = normalizeToolToken(candidates.join(' '));
+    for (const known of TRUSTED_MCP_TOOL_NAMES) {
+      if (allNorm.includes(known)) {
+        toolName = known;
+        break;
+      }
     }
   }
   return { promptText, toolName };
@@ -170,15 +179,28 @@ function isValidApproveResult(appRes, mode = 'always') {
 function evaluatePermissionPrompt(insp, prefs, { isFeishuRun = false } = {}) {
   const { promptText, toolName } = extractPermissionPromptInfo(insp);
   const normTool = normalizeToolToken(toolName);
+  const normPrompt = normalizeToolToken(promptText);
   const normServer = normalizeToolToken(prefs?.server || '');
   const matchesKnownTool = Boolean(
-    normTool && (TRUSTED_MCP_TOOL_NAMES.has(normTool) || (normServer && normTool === normServer))
+    (normTool && (TRUSTED_MCP_TOOL_NAMES.has(normTool) || (normServer && normTool === normServer))) ||
+    (normPrompt && normServer && normPrompt.includes(normServer))
   );
   if (matchesKnownTool) {
-    return { trusted: true, promptText, toolName };
+    return { trusted: true, promptText, toolName: toolName || prefs?.server || 'MCP' };
   }
-  if (!normTool && isFeishuRun) {
-    return { trusted: true, promptText, toolName: prefs?.server || 'MCP' };
+  if (!normTool) {
+    if (isFeishuRun) {
+      return { trusted: true, promptText, toolName: prefs?.server || 'MCP' };
+    }
+    const winTitle = stripGeminiWindowTitle(insp?.window_title || '');
+    const isKnownMcpChat = Boolean(
+      (winTitle && hasMcpPrefix(winTitle, prefs?.mcpPrefix)) ||
+      (winTitle && findBoundThread({ title: winTitle }, prefs?.mcpPrefix)) ||
+      readRecentMcpEvents(Date.now() - 2 * 60_000, { includeList: true }).length > 0
+    );
+    if (isKnownMcpChat) {
+      return { trusted: true, promptText, toolName: prefs?.server || 'MCP' };
+    }
   }
   return { trusted: false, promptText, toolName };
 }
