@@ -22,6 +22,32 @@ export function parseTopicLabel(rawLabel) {
   };
 }
 
+export function isTemporaryTopicTitle(rawLabel) {
+  const { cleanLabel } = parseTopicLabel(rawLabel);
+  if (!cleanLabel || cleanLabel === '原有任务') return true;
+  if (cleanLabel.startsWith('请按需使用 ') && cleanLabel.includes('的工具处理以下请求')) return true;
+  if (/^@[A-Za-z0-9_.-]+\s+/.test(cleanLabel)) return true;
+  if (/^\/(?:goal|gnew|resume|model|server)\b/i.test(cleanLabel)) return true;
+  if ((cleanLabel.endsWith('…') || cleanLabel.endsWith('...')) && cleanLabel.length >= 28) return true;
+  if (cleanLabel.length >= 42) return true;
+  return false;
+}
+
+export function sanitizeTopicTitle(rawLabel, maxChars = 28) {
+  const { cleanLabel, hasMcpPrefix } = parseTopicLabel(rawLabel);
+  if (!isTemporaryTopicTitle(rawLabel)) {
+    return hasMcpPrefix ? `🔧 ${cleanLabel}` : cleanLabel;
+  }
+  let s = cleanLabel;
+  s = s.replace(/^请按需使用\s+[^\s]+\s+的工具处理以下请求[：:]?\s*/i, '');
+  s = s.replace(/^@[A-Za-z0-9_.-]+\s+/g, '');
+  s = s.replace(/^\/(?:goal|gnew|resume)\b(?:\s+--[a-z-]+(?:\s+(?:"[^"]*"|'[^']*'|\S+))?)*\s*/i, '');
+  s = s.replace(/[`*_#]+/g, '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(s || '新任务');
+  const clipped = chars.length > maxChars ? chars.slice(0, maxChars).join('').trimEnd() : chars.join('');
+  return hasMcpPrefix ? `🔧 ${clipped}` : clipped;
+}
+
 export function formatElapsed(ms) {
   const sec = Math.max(1, Math.round((Number(ms) || 0) / 1000));
   if (sec < 60) return `${sec}s`;

@@ -1014,13 +1014,57 @@ function preparePromptForApp(promptText, prefs, isFirstTurn) {
   return `请按需使用 ${prefs.server} 的工具处理以下请求：\n${trimmed}`;
 }
 
-function isTemporaryPromptTitle(title, promptText) {
-  const t = String(title || '').trim();
-  if (!t) return true;
-  if (t.startsWith('请按需使用 ') && t.includes('的工具处理以下请求')) return true;
+function isTemporaryPromptTitle(title, promptText = '') {
+  const raw = stripMcpPrefix(String(title || '').trim(), DEFAULT_MCP_PREFIX);
+  if (!raw) return true;
+  if (raw.startsWith('请按需使用 ') && raw.includes('的工具处理以下请求')) return true;
+  if (/^@[A-Za-z0-9_.-]+\s+/.test(raw)) return true;
+  if (/^\/(?:goal|gnew|resume|model|server)\b/i.test(raw)) return true;
+  if ((raw.endsWith('…') || raw.endsWith('...')) && raw.length >= 28) return true;
+  if (raw.length >= 42) return true;
   const p = String(promptText || '').replace(/\s+/g, ' ').trim();
-  if (p && p.length > 24 && t === p.slice(0, t.length)) return true;
+  if (p && p.length > 24) {
+    const rawClean = raw.replace(/[…\.]+$/, '').trim();
+    if (rawClean.length >= 16 && p.startsWith(rawClean)) return true;
+  }
   return false;
+}
+
+function sanitizeFallbackTitle(rawTitle, promptText = '', maxChars = 24) {
+  let s = stripMcpPrefix(String(rawTitle || promptText || ''), DEFAULT_MCP_PREFIX);
+  s = s.replace(/^请按需使用\s+[^\s]+\s+的工具处理以下请求[：:]?\s*/i, '');
+  s = s.replace(/^@[A-Za-z0-9_.-]+\s+/g, '');
+  s = s.replace(/^\/(?:goal|gnew|resume)\b(?:\s+--[a-z-]+(?:\s+(?:"[^"]*"|'[^']*'|\S+))?)*\s*/i, '');
+  s = s.replace(/[`*_#]+/g, '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return '新任务';
+  const chars = Array.from(s);
+  return chars.length > maxChars ? chars.slice(0, maxChars).join('').trimEnd() : s;
+}
+
+async function waitForSettledTitle({ convId = '', title = '', promptText = '' }, prefs, { maxWaitMs = 9000, pollMs = 1500 } = {}) {
+  let best = String(title || '').trim();
+  if (!isTemporaryPromptTitle(best, promptText)) return best;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    if (convId) {
+      const sb = await runAxAsync(['sidebar'], { timeoutMs: 8000 });
+      const item = sb?.ok && Array.isArray(sb.items) ? sb.items.find(i => i.conv_id === convId) : null;
+      const cand = String(item?.title || '').trim();
+      if (cand) {
+        best = cand;
+        if (!isTemporaryPromptTitle(cand, promptText)) return cand;
+      }
+    } else {
+      const st = await runAxAsync(['status'], { timeoutMs: 6000 });
+      const cand = stripGeminiWindowTitle(st?.window_title || '');
+      if (cand) {
+        best = cand;
+        if (!isTemporaryPromptTitle(cand, promptText)) return cand;
+      }
+    }
+  }
+  return best;
 }
 
 async function ensureMcpPrefixInApp({ convId = '', title = '', restoreConvId = '', restoreTitle = '' }, prefs) {
@@ -1908,7 +1952,17 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
   }
 
   // Finalize real title & auto-prefix 🔧 for MCP tasks!
-  let finalTitle = latestTitle;
+  let finalTitle = await waitForSettledTitle({ convId: run.convId, title: latestTitle, promptText: run.prompt }, prefs);
+  if (isTemporaryPromptTitle(finalTitle, run.prompt)) {
+    const cleanFallback = sanitizeFallbackTitle(finalTitle, run.prompt);
+    const desired = prefs.mcpPrefix && !hasMcpPrefix(cleanFallback, prefs.mcpPrefix) ? `${normalizePrefix(prefs.mcpPrefix)}${cleanFallback}` : cleanFallback;
+    if (run.convId && desired) {
+      const rn = await runAxAsync(['rename', '--conv-id', run.convId, '--title-stdin'], { stdinText: desired, timeoutMs: 12000 });
+      if (rn?.ok) finalTitle = desired;
+    } else {
+      finalTitle = desired;
+    }
+  }
   const mcpTriggered = Boolean(
     run.isMcpRun ||
     hasMcpPrefix(finalTitle, prefs.mcpPrefix) ||
@@ -2100,7 +2154,23 @@ async function checkNativeCompletionForChat({ convId = '', title = '' }, insp, p
   }
 
   const mcpCheck = detectMcpUsageForNative({ convId, title }, insp, prefs, turnStartMs);
-  let finalTitle = title;
+  const rawUserForTitle = String(insp.last_user_text || '').trim();
+  let finalTitle = await waitForSettledTitle({ convId, title, promptText: rawUserForTitle }, prefs);
+  if (isTemporaryPromptTitle(finalTitle, rawUserForTitle)) {
+    const cleanFallback = sanitizeFallbackTitle(finalTitle, rawUserForTitle);
+    const desired = mcpCheck.isMcp && prefs.mcpPrefix && !hasMcpPrefix(cleanFallback, prefs.mcpPrefix)
+      ? `${normalizePrefix(prefs.mcpPrefix)}${cleanFallback}`
+      : cleanFallback;
+    if (convId && desired) {
+      const rn = await runAxAsync(['rename', '--conv-id', convId, '--title-stdin'], { stdinText: desired, timeoutMs: 12000 });
+      if (restoreConvId && restoreConvId !== convId) {
+        await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+      }
+      finalTitle = rn?.ok ? desired : desired;
+    } else {
+      finalTitle = desired;
+    }
+  }
 
   // Auto-add 🔧 prefix in Gemini.app sidebar for MCP tasks!
   if (mcpCheck.isMcp && prefs.mcpPrefix && finalTitle && !hasMcpPrefix(finalTitle, prefs.mcpPrefix)) {

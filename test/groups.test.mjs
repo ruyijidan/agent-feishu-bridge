@@ -392,3 +392,98 @@ test('Gemini Topic Group with sendPost: opens clean post root, persists binding 
   assert.equal(cards[3].options?.replyTo, posts[0].id);
   assert.equal(bridge.groupBindings.grp_gemini.topics[posts[0].id].geminiTitle, '🔧 访问开发设备-续');
 });
+
+test('gdev topic guards clean topic titles against temporary prompt snippets and trusts explicit threadId rebinds', async () => {
+  const { isTemporaryTopicTitle, sanitizeTopicTitle } = await import('../src/cards.mjs');
+  assert.equal(isTemporaryTopicTitle('🔧 小米8性能测试规划'), false);
+  assert.equal(isTemporaryTopicTitle('🔧 @Server36 这是从原对话「小米8性能测试规划（旧归档）」完整无损迁移过来的续跑对话…'), true);
+  assert.equal(isTemporaryTopicTitle('请按需使用 Server36 的工具处理以下请求：检查状态'), true);
+  const cleaned = sanitizeTopicTitle('🔧 @Server36 这是从原对话「小米8性能测试规划（旧归档）」完整无损迁移过来的续跑对话…');
+  assert.ok(cleaned.startsWith('🔧 '));
+  assert.ok(!cleaned.includes('@Server36'));
+  assert.ok(cleaned.length <= 32);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-gdev-title-guard-'));
+  const posts = [];
+  const cards = [];
+  const gdevEvents = [];
+  const codex = {
+    call: async (method, params) => {
+      if (method === 'gdev/events/poll') return { events: gdevEvents.splice(0) };
+      if (method === 'gdev/events/ack' || method === 'gdev/bindTopic') return { ok: true };
+      return {};
+    },
+  };
+  const bridge = new Bridge({
+    codex,
+    send: async () => [],
+    sendCard: async (chat, card, uuid, options) => {
+      const id = `om_card_${cards.length + 1}`;
+      cards.push({ id, chat, card, options });
+      return id;
+    },
+    sendPost: async (chat, post, uuid, options) => {
+      const id = `om_post_${posts.length + 1}`;
+      posts.push({ id, chat, post, options });
+      return id;
+    },
+    stateDir: dir,
+    botId: 'bot_1',
+    log: () => {},
+  });
+  bridge.state.owner = { openId: 'ou_owner' };
+  bridge.groupBindings.grp_gemini = {
+    mode: 'topic',
+    autoReply: true,
+    defaultThreadPrefix: 'gdev:',
+    topics: {
+      om_existing_root: { sourceChat: 'grp_gemini', sessionId: 'sess_orig', geminiTitle: '🔧 小米8性能测试规划', convId: 'c_old_conv' },
+    },
+  };
+  bridge.sessions.grp_gemini = {
+    sess_orig: { id: 'sess_orig', name: '🔧 小米8性能测试规划', threadId: 'gdev:om_existing_root' },
+  };
+
+  // 1. Rebound event carrying existing threadId + new convId + temporary prompt snippet:
+  //    must route to om_existing_root, update convId to c_new_conv, NOT spawn a duplicate topic, and NOT overwrite clean title!
+  gdevEvents.push({
+    id: 'evt-rebind-1',
+    type: 'reply',
+    threadId: 'gdev:om_existing_root',
+    convId: 'c_new_conv',
+    geminiTitle: '🔧 @Server36 这是从原对话「小米8性能测试规划（旧归档）」完整无损迁移过来的续跑对话…',
+    modelLabel: 'Carbon 高',
+    userPrompt: '继续',
+    answer: '新对话已接管完成。',
+  });
+  await bridge.pollGdevTopicEvents();
+  assert.equal(posts.length, 0);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].options?.replyTo, 'om_existing_root');
+  assert.equal(bridge.groupBindings.grp_gemini.topics.om_existing_root.convId, 'c_new_conv');
+  assert.equal(bridge.groupBindings.grp_gemini.topics.om_existing_root.geminiTitle, '🔧 小米8性能测试规划');
+  assert.equal(bridge.sessions.grp_gemini.sess_orig.name, '🔧 小米8性能测试规划');
+
+  // 2. gdev/titleBound with temporary snippet must NOT overwrite clean name
+  await bridge.onNotification({
+    method: 'gdev/titleBound',
+    params: { threadId: 'gdev:om_existing_root', geminiTitle: '🔧 @Server36 超长临时首句标题这是从原对话完整迁移过来的内容…' },
+  });
+  assert.equal(bridge.sessions.grp_gemini.sess_orig.name, '🔧 小米8性能测试规划');
+
+  // 3. Brand-new unbound event with temporary prompt snippet must sanitize Feishu root post title
+  gdevEvents.push({
+    id: 'evt-new-temp-1',
+    type: 'reply',
+    threadId: null,
+    convId: 'c_brand_new',
+    geminiTitle: '🔧 @Server36 请帮我分析最新的抖音安装包并对比模型变化情况不要漏掉任何细节…',
+    modelLabel: 'Carbon 高',
+    userPrompt: '@Server36 请帮我分析',
+    answer: '分析完成。',
+  });
+  await bridge.pollGdevTopicEvents();
+  assert.equal(posts.length, 1);
+  assert.ok(!posts[0].post.zh_cn.title.includes('@Server36'));
+  assert.ok(posts[0].post.zh_cn.title.length <= 28);
+});

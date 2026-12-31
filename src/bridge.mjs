@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { readJson, writePrivate, redact, splitText, workspace } from './config.mjs';
 import { detectSessions } from './remote-watches.mjs';
-import { MAX_CARD_BODY_BYTES, buildTaskCard, buildTopicRootPost, parseTopicLabel } from './cards.mjs';
+import { MAX_CARD_BODY_BYTES, buildTaskCard, buildTopicRootPost, parseTopicLabel, isTemporaryTopicTitle, sanitizeTopicTitle } from './cards.mjs';
 import { resolveHostAlias } from './ssh.mjs';
 
 export const HELP = `Codex 执行服务已连接，项目在开发服务器上执行。
@@ -490,7 +490,7 @@ export class Bridge {
     if (!matchedRootId && ev.threadId) {
       for (const [rootId, ref] of Object.entries(binding.topics)) {
         const s = this.sessions[ref.sourceChat]?.[ref.sessionId];
-        if (s && s.threadId === ev.threadId && (!ev.convId || !ref.convId || ref.convId === ev.convId)) {
+        if (s && s.threadId === ev.threadId) {
           matchedRootId = rootId;
           matchedSession = s;
           break;
@@ -518,11 +518,14 @@ export class Bridge {
         dedupeConvId(matchedRootId, ev.convId);
         metaChanged = true;
       }
-      if (title && matchedRef.geminiTitle !== title) {
+      const incomingTemp = isTemporaryTopicTitle(title);
+      const canUpdateRefTitle = Boolean(title && matchedRef.geminiTitle !== title && (!incomingTemp || !matchedRef.geminiTitle || isTemporaryTopicTitle(matchedRef.geminiTitle)));
+      if (canUpdateRefTitle) {
         matchedRef.geminiTitle = title;
         metaChanged = true;
       }
-      if (title && matchedSession.name !== title) {
+      const canUpdateSessName = Boolean(title && matchedSession.name !== title && (!incomingTemp || !matchedSession.name || isTemporaryTopicTitle(matchedSession.name)));
+      if (canUpdateSessName) {
         matchedSession.name = title;
         metaChanged = true;
       }
@@ -552,23 +555,24 @@ export class Bridge {
       return;
     }
 
-    const session = this.createUniqueSession(groupChat, title, { select: false });
-    const { cleanLabel } = parseTopicLabel(title);
+    const safeNewTitle = isTemporaryTopicTitle(title) ? sanitizeTopicTitle(title) : title;
+    const session = this.createUniqueSession(groupChat, safeNewTitle, { select: false });
+    const { cleanLabel } = parseTopicLabel(safeNewTitle);
     const persistNewTopic = async rootId => {
       if (!rootId) return;
       const newThreadId = `${prefix}${rootId}`;
       session.threadId = newThreadId;
       if (ev.convId) dedupeConvId(rootId, ev.convId);
-      binding.topics[rootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: title, ...(ev.convId ? { convId: ev.convId } : {}) };
+      binding.topics[rootId] = { sourceChat: groupChat, sessionId: session.id, geminiTitle: safeNewTitle, ...(ev.convId ? { convId: ev.convId } : {}) };
       this.save();
-      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, convId: ev.convId || '', geminiTitle: title }, 8000).catch(() => {});
+      await this.codex.call('gdev/bindTopic', { threadId: newThreadId, convId: ev.convId || '', geminiTitle: safeNewTitle }, 8000).catch(() => {});
     };
 
     let newRootId = null;
     let truncated = false;
     if (this.sendCardRaw) {
       const built = buildTaskCard({
-        label: title,
+        label: safeNewTitle,
         sessionId: session.id,
         status: cardStatus,
         body: bodyText,
@@ -580,7 +584,7 @@ export class Bridge {
       truncated = built.truncated;
       if (this.sendPostRaw) {
         const rootPost = buildTopicRootPost({
-          label: title,
+          label: safeNewTitle,
           sessionId: session.id,
           promptPreview,
           modelLabel: safeModelLabel,
@@ -1361,18 +1365,22 @@ export class Bridge {
       if (newTitle) {
         const found = this.findSessionByThreadId(p.threadId);
         if (found) {
-          found.session.name = newTitle;
-          const runMatch = this.runtimeForThread(p.threadId);
-          if (runMatch) runMatch.name = newTitle;
-          for (const binding of Object.values(this.groupBindings || {})) {
-            if (binding?.mode !== 'topic' || !binding.topics) continue;
-            for (const ref of Object.values(binding.topics)) {
-              if (ref.sourceChat === found.chat && ref.sessionId === found.session.id) {
-                ref.geminiTitle = newTitle;
+          const incomingTemp = isTemporaryTopicTitle(newTitle);
+          const allowOverwrite = !incomingTemp || !found.session.name || isTemporaryTopicTitle(found.session.name);
+          if (allowOverwrite) {
+            found.session.name = newTitle;
+            const runMatch = this.runtimeForThread(p.threadId);
+            if (runMatch) runMatch.name = newTitle;
+            for (const binding of Object.values(this.groupBindings || {})) {
+              if (binding?.mode !== 'topic' || !binding.topics) continue;
+              for (const ref of Object.values(binding.topics)) {
+                if (ref.sourceChat === found.chat && ref.sessionId === found.session.id) {
+                  ref.geminiTitle = newTitle;
+                }
               }
             }
+            this.save();
           }
-          this.save();
         }
       }
       return;
