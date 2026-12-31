@@ -140,6 +140,7 @@ function extractPermissionPromptInfo(insp) {
 }
 
 const ACTIONABLE_PERM_BTN_RE = /^(?:始终允许|在此对话中允许|允许一次|允许|不允许|拒绝|Always\s+allow|Allow\s+in\s+this\s+chat|Allow\s+once|Allow|Don't\s+allow|Deny|Reject)$/i;
+const DENY_PERM_BTN_RE = /(?:不允许|拒绝|取消|don'?t\s+allow|do\s+not\s+allow|disallow|deny|reject|cancel)/i;
 
 function hasActionablePermissionButton(insp) {
   const btns = Array.isArray(insp?.permission_buttons) ? insp.permission_buttons : [];
@@ -148,6 +149,22 @@ function hasActionablePermissionButton(insp) {
     const labels = [b?.title, b?.desc, b?.help].map(x => String(x || '').trim()).filter(Boolean);
     return labels.some(l => ACTIONABLE_PERM_BTN_RE.test(l));
   });
+}
+
+function hasActionableAllowButton(insp) {
+  const btns = Array.isArray(insp?.permission_buttons) ? insp.permission_buttons : [];
+  return btns.some(b => {
+    if (b?.enabled === false) return false;
+    const labels = [b?.title, b?.desc, b?.help].map(x => String(x || '').trim()).filter(Boolean);
+    return labels.some(l => ACTIONABLE_PERM_BTN_RE.test(l) && !DENY_PERM_BTN_RE.test(l));
+  });
+}
+
+function isValidApproveResult(appRes, mode = 'always') {
+  if (!appRes?.ok) return false;
+  if (mode === 'deny' || mode === 'reject' || mode === 'none') return true;
+  const pressed = String(appRes.pressed || appRes.clicked || '').trim();
+  return !DENY_PERM_BTN_RE.test(pressed);
 }
 
 function evaluatePermissionPrompt(insp, prefs, { isFeishuRun = false } = {}) {
@@ -1053,9 +1070,10 @@ async function safePeekChat(
     if (approveIfTrusted) {
       if (targetInsp?.ok && targetInsp.has_permission_prompt && hasActionablePermissionButton(targetInsp)) {
         const check = evaluatePermissionPrompt(targetInsp, prefs || loadPrefs(), { isFeishuRun });
-        if (check.trusted) {
+        const canPress = approveMode === 'deny' || hasActionableAllowButton(targetInsp);
+        if (check.trusted && canPress) {
           const appRes = await runAxAsync(['approve', '--mode', approveMode], { timeoutMs: 8000 });
-          if (appRes.ok) {
+          if (isValidApproveResult(appRes, approveMode)) {
             approved = { ...appRes, toolName: check.toolName, promptText: check.promptText };
             await sleep(400);
             targetInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
@@ -1239,7 +1257,7 @@ async function submitAppPrompt(run, promptText, prefs, { forceNew = false } = {}
         if (targetTitle && landed && !titlesMatch(landed, targetTitle, prefs.mcpPrefix)) {
           return { ok: false, error: `当前窗口停留在「${landed}」而非目标对话「${targetTitle}」，为避免串发已中止，请重试。` };
         }
-        if (inspBefore.has_permission_prompt && hasActionablePermissionButton(inspBefore) && prefs.yolo) {
+        if (inspBefore.has_permission_prompt && hasActionableAllowButton(inspBefore) && prefs.yolo) {
           const check = evaluatePermissionPrompt(inspBefore, prefs, { isFeishuRun: true });
           if (check.trusted) {
             await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
@@ -1637,9 +1655,9 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
 
   if (insp.has_permission_prompt && hasActionablePermissionButton(insp)) {
     const check = evaluatePermissionPrompt(insp, prefs, { isFeishuRun: true });
-    if (prefs.yolo && check.trusted) {
+    if (prefs.yolo && check.trusted && hasActionableAllowButton(insp)) {
       const appRes = await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
-      if (appRes.ok) {
+      if (isValidApproveResult(appRes, 'always')) {
         run.approvedCount = (run.approvedCount || 0) + 1;
         const label = check.toolName ? `${check.toolName} · ${appRes.pressed || '始终允许'}` : (appRes.pressed || '始终允许');
         emitProgressForRun(run, prefs, `已自动确认工具调用（${label}，第 ${run.approvedCount} 次）…`);
@@ -2073,9 +2091,9 @@ async function monitorTick() {
             const failNow = now - apState.lastAt > 30_000 ? 0 : (apState.failCount || 0);
             let autoHandled = false;
 
-            if (prefs.yolo && check.trusted && failNow < 3 && now - apState.lastAt >= 1800) {
+            if (prefs.yolo && check.trusted && hasActionableAllowButton(insp) && failNow < 3 && now - apState.lastAt >= 1800) {
               const appRes = await runAxAsync(['approve', '--mode', 'always'], { timeoutMs: 8000 });
-              if (appRes.ok) {
+              if (isValidApproveResult(appRes, 'always')) {
                 autoApproveState.set(keyForPerm, { lastAt: now, failCount: 0 });
                 autoHandled = true;
                 attentionAlerted.delete(keyForPerm);
