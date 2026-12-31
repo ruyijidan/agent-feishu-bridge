@@ -84,6 +84,16 @@ export class Bridge {
     return Boolean(chatId && this.groupBindings?.[chatId]?.mode === 'topic');
   }
   deliveryTarget(run) {
+    if (!run.replyTo && run.sessionId) {
+      const bound = this.findBoundTargetForSession(run.chat, run.sessionId);
+      if (bound) {
+        return {
+          chat: run.replyChat || bound.chat || run.chat,
+          replyTo: bound.replyTo || null,
+          replyInThread: Boolean(bound.replyInThread),
+        };
+      }
+    }
     return {
       chat: run.replyChat || run.chat,
       replyTo: run.replyTo || null,

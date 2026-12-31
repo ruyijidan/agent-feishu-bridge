@@ -1804,28 +1804,39 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
   }
 
   if (run.waitingForIdle && run.queuedPrompt) {
-    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-    if (latestTitle && !titlesMatch(curWin, latestTitle, prefs.mcpPrefix)) {
-      const sel = await selectChatAndVerify({ convId: run.convId, title: latestTitle }, prefs, { maxAttempts: 2 });
-      if (!sel.ok) {
-        emitProgressForRun(run, prefs, `⏳ 等待切回目标对话「${latestTitle}」以发送排队指令…`);
-        return false;
+    const qLock = await acquireRemoteUiLock({ ttl: 40, waitMs: 15000 });
+    if (!qLock.acquired && !qLock.alreadyHeld && !qLock.unsupported) {
+      emitProgressForRun(run, prefs, `⏳ 等待其他进程释放 Gemini.app 窗口锁以发送排队指令…`);
+      return false;
+    }
+    let freshInsp = null;
+    let sendRes = null;
+    try {
+      const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+      if (latestTitle && !titlesMatch(curWin, latestTitle, prefs.mcpPrefix)) {
+        const sel = await selectChatAndVerify({ convId: run.convId, title: latestTitle }, prefs, { maxAttempts: 2 });
+        if (!sel.ok) {
+          emitProgressForRun(run, prefs, `⏳ 等待切回目标对话「${latestTitle}」以发送排队指令…`);
+          return false;
+        }
+        await sleep(250);
       }
-      await sleep(250);
-    }
-    const freshInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
-    if (freshInsp?.ok && freshInsp.is_generating) return false;
-    const qGuardArgs = latestTitle ? ['--expect-title', latestTitle] : [];
-    if (run.goal && !run.goal.keepModel && needsCarbonSwitch(cleanModelDesc(freshInsp?.model_desc || insp?.model_desc) || run.modelLabel)) {
-      const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING, ...qGuardArgs], { timeoutMs: 15000 });
-      if (sm.ok) run.modelLabel = cleanModelDesc(sm.model_desc) || run.modelLabel;
-    }
-    const queuedText = run.queuedPrompt;
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...qGuardArgs], { stdinText: queuedText, timeoutMs: 18000 });
-    if (restoreConvId && restoreConvId !== run.convId) {
-      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-    } else if (!restoreConvId && restoreTitle && latestTitle && !titlesMatch(restoreTitle, latestTitle, prefs.mcpPrefix)) {
-      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+      freshInsp = await runAxAsync(['inspect'], { timeoutMs: 10000 });
+      if (freshInsp?.ok && freshInsp.is_generating) return false;
+      const qGuardArgs = latestTitle ? ['--expect-title', latestTitle] : [];
+      if (run.goal && !run.goal.keepModel && needsCarbonSwitch(cleanModelDesc(freshInsp?.model_desc || insp?.model_desc) || run.modelLabel)) {
+        const sm = await runAxAsync(['set-model', '--model', DEFAULT_GOAL_MODEL, '--thinking', DEFAULT_GOAL_THINKING, ...qGuardArgs], { timeoutMs: 15000 });
+        if (sm.ok) run.modelLabel = cleanModelDesc(sm.model_desc) || run.modelLabel;
+      }
+      const queuedText = run.queuedPrompt;
+      sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...qGuardArgs], { stdinText: queuedText, timeoutMs: 18000 });
+      if (restoreConvId && restoreConvId !== run.convId) {
+        await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+      } else if (!restoreConvId && restoreTitle && latestTitle && !titlesMatch(restoreTitle, latestTitle, prefs.mcpPrefix)) {
+        await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+      }
+    } finally {
+      await releaseRemoteUiLock(qLock);
     }
     if (!sendRes?.ok) {
       const reason = sendRes?.blocked_by || sendRes?.error || 'unknown';
@@ -1933,21 +1944,31 @@ async function finishOrAdvanceRunWithInspect(run, insp, prefs, { sidebarItems = 
       prefs,
       `📝 本轮已完成，正在自动发送你排队的补充要求…\n> 上一轮摘要：${compactOneLine(replyText, 140)}`
     );
-    const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
-    if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
-      const sel = await selectChatAndVerify({ convId: run.convId, title: finalTitle }, prefs, { maxAttempts: 2 });
-      if (!sel.ok) {
-        completeFeishuRun(run, 'completed', `${replyText}\n\n---\n⚠️ 自动续发补充要求时切换对话失败（${sel.error}），请手动重发补充要求。`);
-        return true;
-      }
-      await sleep(250);
+    const sLock = await acquireRemoteUiLock({ ttl: 35, waitMs: 15000 });
+    if (!sLock.acquired && !sLock.alreadyHeld && !sLock.unsupported) {
+      completeFeishuRun(run, 'completed', `${replyText}\n\n---\n⚠️ 自动续发补充要求时 Gemini.app 正被其他进程占用（${sLock.lockedBy}），请手动重发补充要求。`);
+      return true;
     }
-    const steerGuardArgs = finalTitle ? ['--expect-title', finalTitle] : [];
-    const sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...steerGuardArgs], { stdinText: steerText, timeoutMs: 18000 });
-    if (restoreConvId && restoreConvId !== run.convId) {
-      await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
-    } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
-      await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+    let sendRes = null;
+    try {
+      const curWin = stripGeminiWindowTitle((await runAxAsync(['status'], { timeoutMs: 6000 }))?.window_title);
+      if (finalTitle && !titlesMatch(curWin, finalTitle, prefs.mcpPrefix)) {
+        const sel = await selectChatAndVerify({ convId: run.convId, title: finalTitle }, prefs, { maxAttempts: 2 });
+        if (!sel.ok) {
+          completeFeishuRun(run, 'completed', `${replyText}\n\n---\n⚠️ 自动续发补充要求时切换对话失败（${sel.error}），请手动重发补充要求。`);
+          return true;
+        }
+        await sleep(250);
+      }
+      const steerGuardArgs = finalTitle ? ['--expect-title', finalTitle] : [];
+      sendRes = await runAxAsync(['send', '--message-stdin', '--clear', ...steerGuardArgs], { stdinText: steerText, timeoutMs: 18000 });
+      if (restoreConvId && restoreConvId !== run.convId) {
+        await runAxAsync(['select', '--conv-id', restoreConvId], { timeoutMs: 8000 });
+      } else if (!restoreConvId && restoreTitle && finalTitle && !titlesMatch(restoreTitle, finalTitle, prefs.mcpPrefix)) {
+        await runAxAsync(['select', '--match', restoreTitle], { timeoutMs: 8000 });
+      }
+    } finally {
+      await releaseRemoteUiLock(sLock);
     }
     if (!sendRes?.ok) {
       const reason = sendRes?.blocked_by || sendRes?.error || 'send_failed';
